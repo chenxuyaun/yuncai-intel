@@ -1,21 +1,106 @@
-import { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, KeyRound, ShieldCheck, X, XCircle } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { CheckCircle2, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
 
-interface ProviderView {
+type WireProtocol = 'openai-compatible' | 'anthropic' | 'gemini' | 'local-workflow';
+type ModelPurpose = 'chat' | 'image' | 'video' | 'embedding';
+
+interface ModelEntry {
+  id: string;
+  name: string;
+  purpose: ModelPurpose;
+  enabled: boolean;
+}
+
+interface ProviderEntry {
+  id: string;
+  provider_key: string;
+  display_name: string;
+  protocol: WireProtocol;
+  base_url: string;
+  has_key: boolean;
+  key_hint?: string | null;
+  is_default: boolean;
+  is_default_image: boolean;
+  models: ModelEntry[];
+}
+
+interface WeChatView {
   configured: boolean;
   key_hint?: string | null;
-  base_url?: string | null;
-  model?: string | null;
   extra_id_hint?: string | null;
   default_thumb_media_id?: string | null;
 }
 
-interface SettingsView {
-  env_file_exists: boolean;
-  deepseek: ProviderView;
-  muse2api: ProviderView;
-  wechat: ProviderView;
-}
+const PROTOCOL_LABELS: Record<WireProtocol, string> = {
+  'openai-compatible': 'OpenAI 兼容',
+  anthropic: 'Anthropic Messages',
+  gemini: 'Google Gemini',
+  'local-workflow': '本机工作流',
+};
+
+const PURPOSE_LABELS: Record<ModelPurpose, string> = {
+  chat: '对话与写作',
+  image: '绘图',
+  video: '视频',
+  embedding: '向量嵌入',
+};
+
+const CATALOG: Omit<ProviderEntry, 'id' | 'has_key' | 'key_hint' | 'is_default' | 'is_default_image'>[] = [
+  {
+    provider_key: 'qwen',
+    display_name: '通义千问 · DashScope',
+    protocol: 'openai-compatible',
+    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    models: [
+      { id: 'qwen-plus', name: 'Qwen-Plus', purpose: 'chat', enabled: true },
+      { id: 'qwen-flash', name: 'Qwen-Flash', purpose: 'chat', enabled: true },
+    ],
+  },
+  {
+    provider_key: 'openai',
+    display_name: 'OpenAI',
+    protocol: 'openai-compatible',
+    base_url: 'https://api.openai.com/v1',
+    models: [
+      { id: 'gpt-4o', name: 'GPT-4o', purpose: 'chat', enabled: true },
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini', purpose: 'chat', enabled: true },
+    ],
+  },
+  {
+    provider_key: 'anthropic',
+    display_name: 'Anthropic Claude',
+    protocol: 'anthropic',
+    base_url: 'https://api.anthropic.com/v1',
+    models: [{ id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet', purpose: 'chat', enabled: true }],
+  },
+  {
+    provider_key: 'gemini',
+    display_name: 'Google Gemini',
+    protocol: 'gemini',
+    base_url: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    models: [
+      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', purpose: 'chat', enabled: true },
+      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', purpose: 'chat', enabled: true },
+    ],
+  },
+  {
+    provider_key: 'ollama',
+    display_name: 'Ollama 本机模型',
+    protocol: 'openai-compatible',
+    base_url: 'http://127.0.0.1:11434/v1',
+    models: [{ id: 'qwen2.5:14b', name: 'Qwen 2.5 14B', purpose: 'chat', enabled: true }],
+  },
+  {
+    provider_key: 'comfyui',
+    display_name: 'ComfyUI 本机工作流',
+    protocol: 'local-workflow',
+    base_url: 'http://127.0.0.1:8188',
+    models: [
+      { id: 'flux-dev', name: 'FLUX.1 Dev 场景绘图', purpose: 'image', enabled: true },
+      { id: 'wan2.1-i2v', name: 'Wan2.1 图生视频', purpose: 'video', enabled: true },
+    ],
+  },
+];
 
 interface Props {
   onClose: () => void;
@@ -23,195 +108,592 @@ interface Props {
 }
 
 export function SettingsDrawer({ onClose, onUpdated }: Props) {
-  const [view, setView] = useState<SettingsView | null>(null);
-  const [openGroup, setOpenGroup] = useState<'deepseek' | 'muse2api' | 'wechat'>('muse2api');
-  const [busy, setBusy] = useState<string | null>(null);
-  const [note, setNote] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const [providers, setProviders] = useState<ProviderEntry[]>([]);
+  const [wechat, setWechat] = useState<WeChatView | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>('prov-muse2api');
+  const [showAdvanced, setShowAdvanced] = useState(true);
+  const [addingMode, setAddingMode] = useState<'closed' | 'catalog' | 'custom'>('closed');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [notes, setNotes] = useState<Record<string, { ok: boolean; text: string }>>({});
 
-  // Write-only form drafts (never prefilled with plaintext keys)
-  const [dsBase, setDsBase] = useState('');
-  const [dsModel, setDsModel] = useState('');
-  const [dsKey, setDsKey] = useState('');
+  // Expanded editor state
+  const [keyInput, setKeyInput] = useState('');
+  const [displayNameInput, setDisplayNameInput] = useState('');
+  const [baseUrlInput, setBaseUrlInput] = useState('');
+  const [protocolInput, setProtocolInput] = useState<WireProtocol>('openai-compatible');
+  const [newModelId, setNewModelId] = useState('');
+  const [newModelName, setNewModelName] = useState('');
+  const [newModelPurpose, setNewModelPurpose] = useState<ModelPurpose>('chat');
 
-  const [mBase, setMBase] = useState('');
-  const [mModel, setMModel] = useState('');
-  const [mKey, setMKey] = useState('');
+  // Custom add draft
+  const [cName, setCName] = useState('');
+  const [cProto, setCProto] = useState<WireProtocol>('openai-compatible');
+  const [cUrl, setCUrl] = useState('');
+  const [cKey, setCKey] = useState('');
+  const [cModel, setCModel] = useState('');
+  const [cPurpose, setCPurpose] = useState<ModelPurpose>('image');
 
+  // WeChat draft
+  const [wxOpen, setWxOpen] = useState(false);
   const [wxId, setWxId] = useState('');
   const [wxSec, setWxSec] = useState('');
   const [wxThumb, setWxThumb] = useState('');
 
+  const syncEditor = (p: ProviderEntry) => {
+    setKeyInput('');
+    setDisplayNameInput(p.display_name);
+    setBaseUrlInput(p.base_url);
+    setProtocolInput(p.protocol);
+    setNewModelId('');
+    setNewModelName('');
+    setNewModelPurpose(p.provider_key === 'muse2api' ? 'image' : 'chat');
+  };
+
   const load = useCallback(async () => {
     const res = await fetch('/api/v1/settings');
     if (res.ok) {
-      const d: SettingsView = await res.json();
-      setView(d);
-      setDsBase(d.deepseek.base_url ?? '');
-      setDsModel(d.deepseek.model ?? '');
-      setMBase(d.muse2api.base_url ?? '');
-      setMModel(d.muse2api.model ?? '');
-      setWxThumb(d.wechat.default_thumb_media_id ?? '');
+      const d = await res.json();
+      const list: ProviderEntry[] = d.providers ?? [];
+      setProviders(list);
+      setWechat(d.wechat ?? null);
+      setWxThumb(d.wechat?.default_thumb_media_id ?? '');
+      const target = list.find((x) => x.id === expandedId) ?? list[0];
+      if (target) syncEditor(target);
     }
-  }, []);
+  }, [expandedId]);
 
   useEffect(() => {
     void load();
-  }, [load]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const saveGroup = async (group: 'deepseek' | 'muse2api' | 'wechat') => {
-    setBusy(group);
+  const dormantTemplates = useMemo(() => {
+    const existing = new Set(providers.map((p) => p.provider_key));
+    return CATALOG.filter((t) => !existing.has(t.provider_key));
+  }, [providers]);
+
+  const openEditor = (p: ProviderEntry) => {
+    if (expandedId === p.id) {
+      setExpandedId(null);
+      return;
+    }
+    setExpandedId(p.id);
+    setAddingMode('closed');
+    setShowAdvanced(true);
+    syncEditor(p);
+  };
+
+  const saveProvider = async (provider: ProviderEntry, opts?: { apiKey?: string; clearKey?: boolean }) => {
+    setSavingId(provider.id);
     try {
-      const payload =
-        group === 'deepseek'
-          ? { group, base_url: dsBase, model: dsModel, api_key: dsKey || undefined }
-          : group === 'muse2api'
-            ? { group, base_url: mBase, model: mModel, api_key: mKey || undefined }
-            : { group, app_id: wxId || undefined, app_secret: wxSec || undefined, default_thumb_media_id: wxThumb };
-      const res = await fetch('/api/v1/settings', {
+      const res = await fetch('/api/v1/settings/providers', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          provider,
+          api_key: opts?.apiKey?.trim() || undefined,
+          clear_key: opts?.clearKey,
+        }),
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
-      setView(d.settings);
-      setDsKey('');
-      setMKey('');
-      setWxId('');
-      setWxSec('');
-      setNote((prev) => ({ ...prev, [group]: { ok: true, text: d.message } }));
+      setProviders(d.providers);
+      setKeyInput('');
+      setNotes((prev) => ({ ...prev, [provider.id]: { ok: true, text: d.message } }));
       onUpdated();
     } catch (e) {
-      setNote((prev) => ({ ...prev, [group]: { ok: false, text: e instanceof Error ? e.message : '保存失败' } }));
+      setNotes((prev) => ({ ...prev, [provider.id]: { ok: false, text: e instanceof Error ? e.message : '保存失败' } }));
     } finally {
-      setBusy(null);
+      setSavingId(null);
     }
   };
 
-  const testGroup = async (target: 'deepseek' | 'muse2api' | 'wechat') => {
-    setBusy(`test_${target}`);
+  const handleSaveExpanded = async (e: FormEvent, p: ProviderEntry) => {
+    e.preventDefault();
+    await saveProvider(
+      {
+        ...p,
+        display_name: displayNameInput.trim() || p.display_name,
+        base_url: baseUrlInput.trim().replace(/\/+$/, '') || p.base_url,
+        protocol: protocolInput,
+      },
+      { apiKey: keyInput }
+    );
+  };
+
+  const handleDelete = async (id: string) => {
+    const res = await fetch('/api/v1/settings/providers', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      const d = await res.json();
+      setProviders(d.providers);
+      if (expandedId === id) setExpandedId(null);
+      setConfirmDeleteId(null);
+      onUpdated();
+    }
+  };
+
+  const handleProbe = async (p: ProviderEntry) => {
+    setTestingId(p.id);
+    try {
+      const res = await fetch('/api/v1/settings/providers/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: p.id,
+          base_url: expandedId === p.id ? baseUrlInput : p.base_url,
+          protocol: expandedId === p.id ? protocolInput : p.protocol,
+          api_key: expandedId === p.id && keyInput.trim() ? keyInput.trim() : undefined,
+        }),
+      });
+      const d = await res.json();
+      setNotes((prev) => ({ ...prev, [p.id]: { ok: Boolean(d.ok), text: d.message || '检测完成' } }));
+      if (d.ok && Array.isArray(d.models) && d.models.length > 0) {
+        const existing = new Set(p.models.map((m) => m.id));
+        const appended: ModelEntry[] = d.models
+          .filter((mid: string) => !existing.has(mid))
+          .slice(0, 10)
+          .map((mid: string) => ({
+            id: mid,
+            name: mid,
+            purpose: p.is_default_image || p.provider_key === 'muse2api' ? 'image' : 'chat',
+            enabled: true,
+          }));
+        if (appended.length > 0) {
+          await saveProvider({ ...p, models: [...p.models, ...appended] });
+        }
+      }
+    } catch (e) {
+      setNotes((prev) => ({ ...prev, [p.id]: { ok: false, text: e instanceof Error ? e.message : '探测失败' } }));
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleAddFromCatalog = async (tplKey: string) => {
+    const tpl = CATALOG.find((t) => t.provider_key === tplKey);
+    if (!tpl) return;
+    const created: ProviderEntry = {
+      ...tpl,
+      id: `prov-${tpl.provider_key}-${Date.now().toString(36)}`,
+      has_key: false,
+      is_default: false,
+      is_default_image: false,
+    };
+    await saveProvider(created);
+    setAddingMode('closed');
+    setExpandedId(created.id);
+    syncEditor(created);
+  };
+
+  const handleCreateCustom = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!cName.trim() || !cUrl.trim()) return;
+    const created: ProviderEntry = {
+      id: `prov-custom-${Date.now().toString(36)}`,
+      provider_key: 'custom',
+      display_name: cName.trim(),
+      protocol: cProto,
+      base_url: cUrl.trim().replace(/\/+$/, ''),
+      has_key: Boolean(cKey.trim()),
+      is_default: false,
+      is_default_image: cPurpose === 'image',
+      models: cModel.trim()
+        ? [{ id: cModel.trim(), name: cModel.trim(), purpose: cPurpose, enabled: true }]
+        : [],
+    };
+    await saveProvider(created, { apiKey: cKey });
+    setCName('');
+    setCUrl('');
+    setCKey('');
+    setCModel('');
+    setAddingMode('closed');
+    setExpandedId(created.id);
+    syncEditor(created);
+  };
+
+  const handleSaveWechat = async () => {
+    setSavingId('wechat');
+    try {
+      const res = await fetch('/api/v1/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          group: 'wechat',
+          app_id: wxId || undefined,
+          app_secret: wxSec || undefined,
+          default_thumb_media_id: wxThumb,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      setWechat(d.settings?.wechat ?? null);
+      setWxId('');
+      setWxSec('');
+      setNotes((prev) => ({ ...prev, wechat: { ok: true, text: d.message } }));
+    } catch (e) {
+      setNotes((prev) => ({ ...prev, wechat: { ok: false, text: e instanceof Error ? e.message : '保存失败' } }));
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const handleTestWechat = async () => {
+    setTestingId('wechat');
     try {
       const res = await fetch('/api/v1/settings/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target }),
+        body: JSON.stringify({ target: 'wechat' }),
       });
       const d = await res.json();
-      setNote((prev) => ({ ...prev, [target]: { ok: Boolean(d.ok), text: d.message || '检测完成' } }));
-    } catch (e) {
-      setNote((prev) => ({ ...prev, [target]: { ok: false, text: e instanceof Error ? e.message : '检测失败' } }));
+      setNotes((prev) => ({ ...prev, wechat: { ok: Boolean(d.ok), text: d.message } }));
     } finally {
-      setBusy(null);
+      setTestingId(null);
     }
-  };
-
-  const renderNote = (group: string) => {
-    const n = note[group];
-    if (!n) return null;
-    return (
-      <div className={`insp-invariant-box ${n.ok ? 'ok' : ''}`} style={{ padding: '7px 9px', fontSize: 11.5 }}>
-        {n.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
-        <span>{n.text}</span>
-      </div>
-    );
   };
 
   return (
     <div className="modal-backdrop right" onClick={onClose}>
-      <aside className="asst-drawer" onClick={(e) => e.stopPropagation()} aria-label="模型与凭据设置">
+      <aside className="asst-drawer mc-drawer" onClick={(e) => e.stopPropagation()} aria-label="模型中心与凭据设置">
         <div className="diff-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <KeyRound size={17} color="#2563EB" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <KeyRound size={18} color="#2563EB" />
             <div>
-              <h2>模型与凭据设置</h2>
-              <span>只写凭据模式 · 写入本机 .env</span>
+              <h2>模型中心 &amp; 凭据设置</h2>
+              <span>只写密钥 · 服务端直连探测（无 CORS 限制）</span>
             </div>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭设置">
-            <X size={18} />
-          </button>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="btn-blue"
+              style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+              onClick={() => {
+                setExpandedId(null);
+                setAddingMode((m) => (m === 'closed' ? 'catalog' : 'closed'));
+              }}
+            >
+              <Plus size={14} /> {addingMode === 'closed' ? '添加供应商' : '收起'}
+            </button>
+            <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭设置">
+              <X size={18} />
+            </button>
+          </div>
         </div>
 
         <div className="insp-invariant-box" style={{ fontSize: 11.5 }}>
           <ShieldCheck size={15} />
-          <span>接口永不回传明文 Key（仅显示脱敏尾号），留空保存代表保持原值不变；`.env` 已被 `.gitignore` 排除。</span>
+          <span>
+            目录存 <code>.secrets/providers.json</code>，密钥仅写 <code>.env</code>（均被 <code>.gitignore</code> 排除），接口永不回传明文 Key。
+          </span>
         </div>
 
-        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {/* Muse2API */}
-          <div className="insp-item" style={{ gap: 8 }}>
-            <button type="button" className="insp-row-between" style={{ border: 'none', background: 'none', padding: 0, cursor: 'pointer', width: '100%' }} onClick={() => setOpenGroup('muse2api')}>
-              <strong style={{ fontSize: 13 }}>Muse2API 封面生图</strong>
-              <span className={`rf-status-pill status-${view?.muse2api.configured ? 'done' : 'dormant'}`}>
-                {view?.muse2api.configured ? `已配置 ${view.muse2api.key_hint ?? ''}` : '未配置'}
-              </span>
-            </button>
-            {openGroup === 'muse2api' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                <input className="insp-input" value={mBase} onChange={(e) => setMBase(e.target.value)} placeholder="Base URL（例如 https://muse.yuncai.site/v1）" />
-                <input className="insp-input" value={mModel} onChange={(e) => setMModel(e.target.value)} placeholder="模型名（默认 muse-image）" />
-                <input className="insp-input" type="password" autoComplete="new-password" value={mKey} onChange={(e) => setMKey(e.target.value)} placeholder={view?.muse2api.configured ? `已存 ${view.muse2api.key_hint}（留空不覆盖）` : '输入 MUSE2API_API_KEY'} />
-                <div className="insp-row-between">
-                  <button type="button" className="tool-btn" disabled={busy !== null} onClick={() => void testGroup('muse2api')}>
-                    {busy === 'test_muse2api' ? '检测中…' : '测一下'}
-                  </button>
-                  <button type="button" className="btn-blue" disabled={busy !== null} onClick={() => void saveGroup('muse2api')}>
-                    {busy === 'muse2api' ? '保存中…' : '保存并热生效'}
-                  </button>
+        <div className="mc-scroll">
+          {/* Add Provider Catalog / Custom */}
+          {addingMode !== 'closed' && (
+            <div className="mc-add-card">
+              <div className="lens-switch" style={{ width: 'fit-content' }}>
+                <button type="button" className={`lens-btn ${addingMode === 'catalog' ? 'active' : ''}`} onClick={() => setAddingMode('catalog')}>
+                  内置主流供应商
+                </button>
+                <button type="button" className={`lens-btn ${addingMode === 'custom' ? 'active' : ''}`} onClick={() => setAddingMode('custom')}>
+                  自定义兼容端点
+                </button>
+              </div>
+              {addingMode === 'catalog' ? (
+                dormantTemplates.length === 0 ? (
+                  <p className="insp-empty">内置主流供应商均已添加，可切换「自定义兼容端点」添加任意聚合网关。</p>
+                ) : (
+                  <div className="mc-catalog-grid">
+                    {dormantTemplates.map((tpl) => (
+                      <button key={tpl.provider_key} type="button" className="mc-catalog-btn" onClick={() => void handleAddFromCatalog(tpl.provider_key)}>
+                        <strong>{tpl.display_name}</strong>
+                        <span>{PROTOCOL_LABELS[tpl.protocol]} · {tpl.models.length} 模型</span>
+                      </button>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <form className="mc-form" autoComplete="off" onSubmit={(e) => void handleCreateCustom(e)}>
+                  <div className="mc-grid-2">
+                    <label className="mc-field">
+                      <span>供应商名称 *</span>
+                      <input className="insp-input" required placeholder="例：One API / 自建 Muse2API" value={cName} onChange={(e) => setCName(e.target.value)} />
+                    </label>
+                    <label className="mc-field">
+                      <span>兼容协议</span>
+                      <select className="insp-input" value={cProto} onChange={(e) => setCProto(e.target.value as WireProtocol)}>
+                        {Object.entries(PROTOCOL_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                      </select>
+                    </label>
+                  </div>
+                  <label className="mc-field">
+                    <span>Base URL *</span>
+                    <input className="insp-input" required placeholder="https://api.example.com/v1" value={cUrl} onChange={(e) => setCUrl(e.target.value)} />
+                  </label>
+                  <div className="mc-grid-2">
+                    <label className="mc-field">
+                      <span>首个模型 ID</span>
+                      <input className="insp-input" placeholder="例：muse-image" value={cModel} onChange={(e) => setCModel(e.target.value)} />
+                    </label>
+                    <label className="mc-field">
+                      <span>默认用途</span>
+                      <select className="insp-input" value={cPurpose} onChange={(e) => setCPurpose(e.target.value as ModelPurpose)}>
+                        {Object.entries(PURPOSE_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                      </select>
+                    </label>
+                  </div>
+                  <label className="mc-field">
+                    <span>API Key（只写不回显）</span>
+                    <input className="insp-input" type="password" autoComplete="new-password" placeholder="sk-..." value={cKey} onChange={(e) => setCKey(e.target.value)} />
+                  </label>
+                  <div className="insp-row-between" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                    <button type="button" className="tool-btn" onClick={() => setAddingMode('closed')}>取消</button>
+                    <button type="submit" className="btn-blue">创建并保存</button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
+
+          {/* Provider Rows */}
+          {providers.map((p) => {
+            const isOpen = expandedId === p.id;
+            const enabledCnt = p.models.filter((m) => m.enabled).length;
+            const note = notes[p.id];
+            return (
+              <div key={p.id} className={`mc-row ${isOpen ? 'open' : ''}`}>
+                <div className="mc-row-head">
+                  <div className="mc-row-info">
+                    <div className="mc-title-line">
+                      <span className={`rf-status-dot status-${p.has_key ? 'done' : 'idle'}`} />
+                      <strong>{p.display_name}</strong>
+                      {p.is_default && <span className="insp-ref-pill">默认对话</span>}
+                      {p.is_default_image && <span className="rf-status-pill status-done">默认生图</span>}
+                      <span className="insp-pill-gray">{PROTOCOL_LABELS[p.protocol]}</span>
+                      <span className="insp-muted tabular">{enabledCnt}/{p.models.length} 模型</span>
+                    </div>
+                    <div className="mc-sub-line">
+                      <code>{p.base_url}</code>
+                      {p.key_hint && <span>· {p.key_hint}</span>}
+                    </div>
+                  </div>
+                  <div className="mc-row-actions">
+                    <button type="button" className="tool-btn mc-sm" disabled={testingId === p.id} onClick={() => void handleProbe(p)}>
+                      {testingId === p.id ? '检测中…' : '检测'}
+                    </button>
+                    {!p.is_default && p.models.some((m) => m.purpose === 'chat') && (
+                      <button type="button" className="tool-btn mc-sm" onClick={() => void saveProvider({ ...p, is_default: true })}>
+                        设为默认
+                      </button>
+                    )}
+                    {!p.is_default_image && p.models.some((m) => m.purpose === 'image') && (
+                      <button type="button" className="tool-btn mc-sm" onClick={() => void saveProvider({ ...p, is_default_image: true })}>
+                        设为默认图
+                      </button>
+                    )}
+                    <button type="button" className={isOpen ? 'btn-blue mc-sm' : 'tool-btn mc-sm'} onClick={() => openEditor(p)}>
+                      {isOpen ? '收起' : '配置'}
+                    </button>
+                    {confirmDeleteId === p.id ? (
+                      <>
+                        <button type="button" className="btn-danger-outline mc-sm" onClick={() => void handleDelete(p.id)}>确认删</button>
+                        <button type="button" className="tool-btn mc-sm" onClick={() => setConfirmDeleteId(null)}>取消</button>
+                      </>
+                    ) : (
+                      <button type="button" className="icon-btn" style={{ width: 28, height: 28 }} title="删除供应商" onClick={() => setConfirmDeleteId(p.id)}>
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
                 </div>
-                {renderNote('muse2api')}
+
+                {note && (
+                  <div className={`insp-invariant-box ${note.ok ? 'ok' : ''}`} style={{ padding: '6px 9px', fontSize: 11.5 }}>
+                    {note.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                    <span>{note.text}</span>
+                  </div>
+                )}
+
+                {isOpen && (
+                  <form className="mc-editor" onSubmit={(e) => void handleSaveExpanded(e, p)}>
+                    <div className="mc-key-row">
+                      <label className="mc-field" style={{ flex: 1 }}>
+                        <span>API Key（只写不回显明文）</span>
+                        <input
+                          className="insp-input"
+                          type="password"
+                          autoComplete="new-password"
+                          placeholder={p.has_key ? `已存 ${p.key_hint}，留空不修改` : '粘贴 API Key，如 sk-...'}
+                          value={keyInput}
+                          onChange={(e) => setKeyInput(e.target.value)}
+                        />
+                      </label>
+                      {p.has_key && p.protocol !== 'local-workflow' && (
+                        <button
+                          type="button"
+                          className="btn-danger-outline"
+                          style={{ alignSelf: 'flex-end' }}
+                          onClick={() => void saveProvider(p, { clearKey: true })}
+                        >
+                          清除密钥
+                        </button>
+                      )}
+                    </div>
+
+                    <button type="button" className="mc-adv-toggle" onClick={() => setShowAdvanced((v) => !v)}>
+                      {showAdvanced ? '▾ 收起自定义设置与模型目录' : '▸ 展开自定义设置与模型目录（Base URL / 模型增删）'}
+                    </button>
+
+                    {showAdvanced && (
+                      <div className="mc-adv-box">
+                        <div className="mc-grid-2">
+                          <label className="mc-field">
+                            <span>显示名称</span>
+                            <input className="insp-input" value={displayNameInput} onChange={(e) => setDisplayNameInput(e.target.value)} />
+                          </label>
+                          <label className="mc-field">
+                            <span>兼容协议</span>
+                            <select className="insp-input" value={protocolInput} onChange={(e) => setProtocolInput(e.target.value as WireProtocol)}>
+                              {Object.entries(PROTOCOL_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                            </select>
+                          </label>
+                        </div>
+                        <label className="mc-field">
+                          <span>接口地址 Base URL</span>
+                          <input className="insp-input" value={baseUrlInput} onChange={(e) => setBaseUrlInput(e.target.value)} />
+                        </label>
+
+                        <div className="mc-models-box">
+                          <div className="insp-row-between">
+                            <strong style={{ fontSize: 12 }}>模型目录（{p.models.length}）</strong>
+                            <button type="button" className="tool-btn mc-sm" disabled={testingId === p.id} onClick={() => void handleProbe(p)}>
+                              <RefreshCw size={12} /> 拉取远端模型
+                            </button>
+                          </div>
+                          <div className="mc-model-list">
+                            {p.models.map((m) => (
+                              <div key={m.id} className={`mc-model-item ${m.enabled ? '' : 'off'}`}>
+                                <label>
+                                  <input
+                                    type="checkbox"
+                                    checked={m.enabled}
+                                    onChange={() => {
+                                      const next = p.models.map((x) => (x.id === m.id ? { ...x, enabled: !x.enabled } : x));
+                                      void saveProvider({ ...p, models: next });
+                                    }}
+                                  />
+                                  <strong>{m.name}</strong>
+                                  <code>{m.id}</code>
+                                  <span className="insp-pill-gray">{PURPOSE_LABELS[m.purpose]}</span>
+                                </label>
+                                <button
+                                  type="button"
+                                  className="link-btn"
+                                  style={{ color: '#94A3B8' }}
+                                  onClick={() => {
+                                    const next = p.models.filter((x) => x.id !== m.id);
+                                    void saveProvider({ ...p, models: next });
+                                  }}
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                          <div className="mc-add-model">
+                            <input className="insp-input" placeholder="新增模型 ID" value={newModelId} onChange={(e) => setNewModelId(e.target.value)} />
+                            <input className="insp-input" placeholder="显示名（可选）" value={newModelName} onChange={(e) => setNewModelName(e.target.value)} />
+                            <select className="insp-input" value={newModelPurpose} onChange={(e) => setNewModelPurpose(e.target.value as ModelPurpose)}>
+                              {Object.entries(PURPOSE_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                            </select>
+                            <button
+                              type="button"
+                              className="tool-btn"
+                              onClick={() => {
+                                const mid = newModelId.trim();
+                                if (!mid || p.models.some((x) => x.id === mid)) return;
+                                const next = [...p.models, { id: mid, name: newModelName.trim() || mid, purpose: newModelPurpose, enabled: true }];
+                                setNewModelId('');
+                                setNewModelName('');
+                                void saveProvider({ ...p, models: next });
+                              }}
+                            >
+                              ＋ 加入
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="insp-row-between" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                      <button type="button" className="tool-btn" onClick={() => setExpandedId(null)}>取消</button>
+                      <button type="submit" className="btn-blue" disabled={savingId === p.id}>
+                        {savingId === p.id ? '保存中…' : '保存供应商'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            );
+          })}
+
+          {/* WeChat Draft-Only Publisher Section */}
+          <div className={`mc-row ${wxOpen ? 'open' : ''}`}>
+            <div className="mc-row-head">
+              <div className="mc-row-info">
+                <div className="mc-title-line">
+                  <span className={`rf-status-dot status-${wechat?.configured ? 'done' : 'idle'}`} />
+                  <strong>微信公众号（仅草稿箱）</strong>
+                  <span className="rf-status-pill status-done">物理无群发</span>
+                </div>
+                <div className="mc-sub-line">
+                  <code>/cgi-bin/draft/add</code>
+                  {wechat?.extra_id_hint && <span>· AppID {wechat.extra_id_hint}</span>}
+                </div>
+              </div>
+              <div className="mc-row-actions">
+                <button type="button" className="tool-btn mc-sm" disabled={testingId === 'wechat'} onClick={() => void handleTestWechat()}>
+                  {testingId === 'wechat' ? '检测中…' : '测 Token'}
+                </button>
+                <button type="button" className={wxOpen ? 'btn-blue mc-sm' : 'tool-btn mc-sm'} onClick={() => setWxOpen((v) => !v)}>
+                  {wxOpen ? '收起' : '配置'}
+                </button>
+              </div>
+            </div>
+            {notes.wechat && (
+              <div className={`insp-invariant-box ${notes.wechat.ok ? 'ok' : ''}`} style={{ padding: '6px 9px', fontSize: 11.5 }}>
+                {notes.wechat.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                <span>{notes.wechat.text}</span>
               </div>
             )}
-          </div>
-
-          {/* DeepSeek */}
-          <div className="insp-item" style={{ gap: 8 }}>
-            <button type="button" className="insp-row-between" style={{ border: 'none', background: 'none', padding: 0, cursor: 'pointer', width: '100%' }} onClick={() => setOpenGroup('deepseek')}>
-              <strong style={{ fontSize: 13 }}>DeepSeek 搜索与写作</strong>
-              <span className={`rf-status-pill status-${view?.deepseek.configured ? 'done' : 'dormant'}`}>
-                {view?.deepseek.configured ? `已配置 ${view.deepseek.key_hint ?? ''}` : '未配置'}
-              </span>
-            </button>
-            {openGroup === 'deepseek' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                <input className="insp-input" value={dsBase} onChange={(e) => setDsBase(e.target.value)} placeholder="https://api.deepseek.com" />
-                <input className="insp-input" value={dsModel} onChange={(e) => setDsModel(e.target.value)} placeholder="deepseek-chat" />
-                <input className="insp-input" type="password" autoComplete="new-password" value={dsKey} onChange={(e) => setDsKey(e.target.value)} placeholder={view?.deepseek.configured ? `已存 ${view.deepseek.key_hint}（留空不覆盖）` : '输入 DEEPSEEK_API_KEY'} />
-                <div className="insp-row-between">
-                  <button type="button" className="tool-btn" disabled={busy !== null} onClick={() => void testGroup('deepseek')}>
-                    {busy === 'test_deepseek' ? '检测中…' : '测一下'}
-                  </button>
-                  <button type="button" className="btn-blue" disabled={busy !== null} onClick={() => void saveGroup('deepseek')}>
-                    {busy === 'deepseek' ? '保存中…' : '保存'}
+            {wxOpen && (
+              <div className="mc-editor">
+                <div className="mc-grid-2">
+                  <label className="mc-field">
+                    <span>AppID（留空不修改）</span>
+                    <input className="insp-input" placeholder={wechat?.extra_id_hint ? `已存 ${wechat.extra_id_hint}` : 'wx...'} value={wxId} onChange={(e) => setWxId(e.target.value)} />
+                  </label>
+                  <label className="mc-field">
+                    <span>AppSecret（只写不回显）</span>
+                    <input className="insp-input" type="password" autoComplete="new-password" placeholder={wechat?.key_hint ? `已存 ${wechat.key_hint}` : '粘贴 Secret'} value={wxSec} onChange={(e) => setWxSec(e.target.value)} />
+                  </label>
+                </div>
+                <label className="mc-field">
+                  <span>默认封面 thumb_media_id（可选）</span>
+                  <input className="insp-input" placeholder="留空则自动上传 900×383 几何默认封面" value={wxThumb} onChange={(e) => setWxThumb(e.target.value)} />
+                </label>
+                <div className="insp-row-between" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                  <button type="button" className="btn-blue" disabled={savingId === 'wechat'} onClick={() => void handleSaveWechat()}>
+                    保存微信配置
                   </button>
                 </div>
-                {renderNote('deepseek')}
-              </div>
-            )}
-          </div>
-
-          {/* WeChat Draft-Only */}
-          <div className="insp-item" style={{ gap: 8 }}>
-            <button type="button" className="insp-row-between" style={{ border: 'none', background: 'none', padding: 0, cursor: 'pointer', width: '100%' }} onClick={() => setOpenGroup('wechat')}>
-              <strong style={{ fontSize: 13 }}>微信公众号（仅草稿箱）</strong>
-              <span className={`rf-status-pill status-${view?.wechat.configured ? 'done' : 'dormant'}`}>
-                {view?.wechat.configured ? `已配置 ${view.wechat.extra_id_hint ?? ''}` : '未配置'}
-              </span>
-            </button>
-            {openGroup === 'wechat' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                <input className="insp-input" autoComplete="off" value={wxId} onChange={(e) => setWxId(e.target.value)} placeholder={view?.wechat.extra_id_hint ? `已存 AppID ${view.wechat.extra_id_hint}（留空不覆盖）` : '输入 WECHAT_APP_ID'} />
-                <input className="insp-input" type="password" autoComplete="new-password" value={wxSec} onChange={(e) => setWxSec(e.target.value)} placeholder={view?.wechat.key_hint ? `已存 Secret ${view.wechat.key_hint}（留空不覆盖）` : '输入 WECHAT_APP_SECRET'} />
-                <input className="insp-input" value={wxThumb} onChange={(e) => setWxThumb(e.target.value)} placeholder="可选默认封面 thumb_media_id" />
-                <div className="insp-row-between">
-                  <button type="button" className="tool-btn" disabled={busy !== null} onClick={() => void testGroup('wechat')}>
-                    {busy === 'test_wechat' ? '检测中…' : '测一下 Token'}
-                  </button>
-                  <button type="button" className="btn-blue" disabled={busy !== null} onClick={() => void saveGroup('wechat')}>
-                    {busy === 'wechat' ? '保存中…' : '保存'}
-                  </button>
-                </div>
-                {renderNote('wechat')}
               </div>
             )}
           </div>

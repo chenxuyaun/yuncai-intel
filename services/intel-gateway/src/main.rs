@@ -174,6 +174,110 @@ fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+async fn save_provider_handler(
+    State(st): State<GatewayState>,
+    Json(body): Json<settings::SaveProviderDto>,
+) -> impl IntoResponse {
+    let is_image = body.provider.is_default_image || body.provider.provider_key == "muse2api";
+    let is_deepseek = body.provider.provider_key == "deepseek";
+    match settings::upsert_provider(body) {
+        Ok((providers, message)) => {
+            if is_image {
+                let next_muse = match (
+                    settings::read_env_value("MUSE2API_BASE_URL"),
+                    settings::read_env_value("MUSE2API_API_KEY"),
+                ) {
+                    (Some(base_url), Some(api_key)) => Some(Muse2ApiConfig {
+                        base_url,
+                        api_key,
+                        model: settings::read_env_value("MUSE2API_MODEL").unwrap_or_else(|| "muse-image".into()),
+                    }),
+                    _ => None,
+                };
+                *st.muse.write().await = next_muse;
+            }
+            if is_deepseek {
+                *st.deepseek.write().await = DeepSeekClient::from_env().ok().map(Arc::new);
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "message": message,
+                    "providers": providers,
+                    "settings": settings::build_settings_view()
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn delete_provider_handler(Json(body): Json<settings::DeleteProviderDto>) -> impl IntoResponse {
+    match settings::delete_provider(&body.id) {
+        Ok(providers) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "providers": providers, "settings": settings::build_settings_view() }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+/// Server-side provider probe (bypasses browser CORS and never leaks stored keys).
+async fn probe_provider_handler(
+    State(st): State<GatewayState>,
+    Json(body): Json<settings::ProbeProviderDto>,
+) -> impl IntoResponse {
+    let base = body.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "message": "Base URL 不能为空" }))).into_response();
+    }
+    let stored_key = body.id.as_deref().and_then(|id| {
+        settings::load_providers()
+            .into_iter()
+            .find(|p| p.id == id)
+            .and_then(|p| settings::get_provider_secret(&p))
+    });
+    let effective_key = body
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or(stored_key);
+
+    let url = if body.protocol == "local-workflow" {
+        format!("{base}/system_stats")
+    } else {
+        format!("{base}/models")
+    };
+    let mut req = st.http.get(&url).timeout(Duration::from_secs(10));
+    if let Some(k) = effective_key {
+        req = req.bearer_auth(k);
+    }
+    match req.send().await {
+        Ok(r) if r.status().is_success() => {
+            let v: serde_json::Value = r.json().await.unwrap_or_default();
+            let models: Vec<String> = v
+                .get("data")
+                .and_then(|d| d.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.get("id").and_then(|i| i.as_str()).map(String::from))
+                        .take(30)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let msg = if models.is_empty() {
+                "端点连通正常".to_string()
+            } else {
+                format!("连通正常，拉取到 {} 个模型", models.len())
+            };
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true, "message": msg, "models": models }))).into_response()
+        }
+        Ok(r) => (StatusCode::OK, Json(serde_json::json!({ "ok": false, "message": format!("端点返回 HTTP {}", r.status()), "models": [] }))).into_response(),
+        Err(e) => (StatusCode::OK, Json(serde_json::json!({ "ok": false, "message": format!("连接失败：{e}"), "models": [] }))).into_response(),
+    }
+}
+
 async fn get_settings() -> Json<settings::SettingsView> {
     Json(settings::build_settings_view())
 }
@@ -1202,6 +1306,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/health", get(health))
         .route("/api/v1/settings", get(get_settings).put(put_settings))
         .route("/api/v1/settings/test", post(test_settings))
+        .route("/api/v1/settings/providers", put(save_provider_handler).delete(delete_provider_handler))
+        .route("/api/v1/settings/providers/probe", post(probe_provider_handler))
         .route("/openapi.json", get(openapi_json))
         .route("/api/v1/architecture/manifest", get(architecture_manifest))
         .route("/api/v1/snapshots/{snapshot_id}/preview", get(preview_snapshot))
