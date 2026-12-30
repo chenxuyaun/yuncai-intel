@@ -87,7 +87,10 @@ interface ChatMsg {
   role: 'user' | 'assistant';
   content: string;
   meta?: string;
-  tools?: { tool: string; ok: boolean; summary: string }[];
+  plan?: string[];
+  steps?: string[];
+  tools?: { tool: string; ok: boolean; summary: string; diff?: string }[];
+  approvalRunId?: string | null;
 }
 
 function FlowCanvasInner({
@@ -926,21 +929,44 @@ export default function App() {
           }
           if (!data) continue;
           const obj = JSON.parse(data);
+          if (ev === 'plan' && Array.isArray(obj.steps)) {
+            setChatMsgs((prev) => prev.map((m) => (m.id === aid ? { ...m, plan: obj.steps } : m)));
+          }
+          if (ev === 'step' && obj.thought) {
+            setChatMsgs((prev) =>
+              prev.map((m) =>
+                m.id === aid ? { ...m, steps: [...(m.steps ?? []), `第${obj.step}步：${obj.thought}`] } : m
+              )
+            );
+          }
           if (ev === 'tool') {
             setChatMsgs((prev) =>
               prev.map((m) =>
                 m.id === aid
-                  ? { ...m, tools: [...(m.tools ?? []), { tool: obj.tool, ok: Boolean(obj.ok), summary: obj.summary || '' }] }
+                  ? {
+                      ...m,
+                      tools: [
+                        ...(m.tools ?? []),
+                        { tool: obj.tool, ok: Boolean(obj.ok), summary: obj.summary || '', diff: obj.diff || undefined },
+                      ],
+                    }
                   : m
               )
             );
-            if (obj.ok && obj.result?.run_id && ['intel_start_article', 'intel_start_image_batch', 'intel_fork_run', 'intel_retry_run'].includes(obj.tool)) {
+            if (obj.ok && obj.result?.run_id && ['intel_start_article', 'intel_start_image_batch', 'intel_start_xhs_card', 'intel_fork_run', 'intel_retry_run'].includes(obj.tool)) {
               setActiveRunId(String(obj.result.run_id));
             }
             if (obj.ok) {
               void fetchOverview();
               if (activeRunId) void fetchTrace(activeRunId);
             }
+          }
+          if (ev === 'approval_link') {
+            setChatMsgs((prev) =>
+              prev.map((m) =>
+                m.id === aid ? { ...m, approvalRunId: obj.run_id ? String(obj.run_id) : activeRunId || 'current' } : m
+              )
+            );
           }
           if (ev === 'delta' && obj.delta) setChatMsgs((prev) => prev.map((m) => (m.id === aid ? { ...m, content: m.content + obj.delta } : m)));
           if (ev === 'done') setChatMsgs((prev) => prev.map((m) => (m.id === aid ? { ...m, meta: `$${Number(obj.cost_usd || 0).toFixed(4)}${obj.tools_executed ? ` · ${obj.tools_executed} 操作` : ''}` } : m)));
@@ -1439,6 +1465,19 @@ export default function App() {
             <div className="asst-msgs">
               {chatMsgs.map((m) => (
                 <div key={m.id} className={`asst-msg ${m.role}`}>
+                  {m.plan && m.plan.length > 0 && (
+                    <div style={{ fontSize: 11, marginBottom: 6, padding: '5px 8px', borderRadius: 6, background: '#EFF6FF', border: '1px solid #BFDBFE', color: '#1E3A8A' }}>
+                      <strong>执行计划：</strong>
+                      {m.plan.join(' → ')}
+                    </div>
+                  )}
+                  {m.steps && m.steps.length > 0 && (
+                    <div style={{ fontSize: 10.5, color: '#64748B', marginBottom: 4, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      {m.steps.map((s, i) => (
+                        <div key={i}>▸ {s}</div>
+                      ))}
+                    </div>
+                  )}
                   {m.tools && m.tools.length > 0 && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6 }}>
                       {m.tools.map((t, i) => (
@@ -1453,12 +1492,31 @@ export default function App() {
                             color: t.ok ? '#166534' : '#B91C1C',
                           }}
                         >
-                          <strong>{t.ok ? '✓' : '✗'} {t.tool}</strong> · {t.summary}
+                          <div><strong>{t.ok ? '✓' : '✗'} {t.tool}</strong> · {t.summary}</div>
+                          {t.diff && <code style={{ fontSize: 10, display: 'block', marginTop: 2, opacity: 0.9 }}>变更：{t.diff}</code>}
                         </div>
                       ))}
                     </div>
                   )}
-                  <div>{m.content || (chatBusy && m.role === 'assistant' ? '思考中…' : '')}</div>
+                  <div>{m.content || (chatBusy && m.role === 'assistant' ? '思考与执行中…' : '')}</div>
+                  {m.approvalRunId && (
+                    <button
+                      type="button"
+                      className="btn-blue"
+                      style={{ marginTop: 8, height: 30, fontSize: 12 }}
+                      onClick={() => {
+                        if (m.approvalRunId && m.approvalRunId !== 'current') {
+                          setActiveRunId(m.approvalRunId);
+                        }
+                        setLens('trace');
+                        setSelectedNodeId('ed25519');
+                        setFocusRequest({ id: 'ed25519', tick: Date.now() });
+                        setAsstOpen(false);
+                      }}
+                    >
+                      打开 Ed25519 审批闸门 →
+                    </button>
+                  )}
                   {m.meta && <div className="asst-meta tabular">{m.meta}</div>}
                 </div>
               ))}
