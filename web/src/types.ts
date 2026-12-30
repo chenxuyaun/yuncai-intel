@@ -1,6 +1,7 @@
 export interface RunSummary {
   id: string;
   topic_id?: string;
+  workflow_kind?: string;
   objective: string;
   status: string;
   cost_usd: number;
@@ -8,6 +9,7 @@ export interface RunSummary {
   checkpoints: { id: string; node_name: string; status: string; summary: string; latency_ms: number }[];
   evidence_bundle?: { bundle_sha256: string; items: EvidenceItem[] } | null;
   article?: ArticleDraft | null;
+  artifact_json?: Record<string, unknown> | null;
 }
 
 export interface EvidenceItem {
@@ -131,12 +133,15 @@ export interface RunTraceData {
   run: {
     id: string;
     topic_id: string;
+    workflow_kind?: string;
     objective: string;
     status: string;
     budget: { max_turns: number; max_tool_calls: number; max_total_tokens: number; max_cost_usd: number };
     usage: { turns_used: number; tool_calls_used: number; input_tokens: number; cached_input_tokens: number; output_tokens: number; cost_usd: number };
     evidence_bundle?: { bundle_sha256: string; frozen_at?: string; items: EvidenceItem[] } | null;
     article?: ArticleDraft | null;
+    input_json?: Record<string, unknown> | null;
+    artifact_json?: Record<string, unknown> | null;
     error?: string | null;
     created_at: string;
     updated_at: string;

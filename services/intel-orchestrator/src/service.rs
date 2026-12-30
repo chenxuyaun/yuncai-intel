@@ -1,11 +1,12 @@
-use crate::pipeline::{draft_and_audit, execute_pipeline, record_checkpoint, OrchestratorHandle};
+use crate::pipeline::{draft_and_audit, record_checkpoint, OrchestratorHandle};
+use crate::workflows::{WorkflowContext, WorkflowRegistry};
 use chrono::Utc;
 use contracts_proto::intel::v1::{
     orchestrator_service_server::OrchestratorService, AgUiEventFrame, ForkFromBundleRequest,
     GetWorkflowRequest, HumanApprovalRequest, HumanApprovalResponse, StartWorkflowRequest,
     StartWorkflowResponse, StreamRunEventsRequest, WorkflowSnapshotResponse,
 };
-use domain_core::{Topic, WorkflowRun};
+use domain_core::{parse_workflow_kind, Topic, WorkflowRun, WORKFLOW_KIND_INTEL_ARTICLE};
 use infra_model_router::ModelRouter;
 use infra_nats::NatsBus;
 use infra_postgres::PostgresStore;
@@ -39,6 +40,7 @@ impl OrchestratorSvc {
             pg: self.pg.clone(),
             nats: self.nats.clone(),
             router: self.router.clone(),
+            seaweed: self.seaweed.clone(),
             ingestor_url: self.ingestor_url.clone(),
             tx: self.tx.clone(),
             seq: Arc::new(AtomicU64::new(self.seq.fetch_add(10000, Ordering::Relaxed))),
@@ -113,16 +115,28 @@ impl OrchestratorService for OrchestratorSvc {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
+        let workflow_kind = parse_workflow_kind(&req.workflow_kind)
+            .map_err(Status::invalid_argument)?
+            .to_string();
+        let input_json = if req.input_json.trim().is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(&req.input_json).map_err(|e| Status::invalid_argument(format!("input_json 格式非法：{e}")))?)
+        };
+
         let mut run = WorkflowRun {
             id: run_id,
             tenant_id,
             topic_id,
+            workflow_kind,
             objective: req.objective.clone(),
             status: "planned".into(),
             budget,
             usage: BudgetUsage::default(),
             evidence_bundle: None,
             article: None,
+            input_json,
+            artifact_json: None,
             error: None,
             created_at: now,
             updated_at: now,
@@ -135,7 +149,16 @@ impl OrchestratorService for OrchestratorSvc {
         let traceparent = req.traceparent.clone();
         tokio::spawn(async move {
             let branch_id = Uuid::now_v7();
-            if let Err(err) = execute_pipeline(&handle, &mut run, branch_id, &query, max_sources, &traceparent).await {
+            let registry = WorkflowRegistry::default_registry();
+            let ctx = WorkflowContext {
+                handle: &handle,
+                run: &mut run,
+                branch_id,
+                query: &query,
+                max_sources,
+                traceparent: &traceparent,
+            };
+            if let Err(err) = registry.dispatch(ctx).await {
                 run.status = "failed".into();
                 run.error = Some(err.clone());
                 run.updated_at = Utc::now();
@@ -195,12 +218,15 @@ impl OrchestratorService for OrchestratorSvc {
             id: run_id,
             tenant_id: source.tenant_id,
             topic_id: source.topic_id,
+            workflow_kind: WORKFLOW_KIND_INTEL_ARTICLE.into(),
             objective: format!("{}（分叉：{}）", source.objective, feedback),
             status: "drafting".into(),
             budget: source.budget,
             usage: BudgetUsage::default(),
             evidence_bundle: Some(bundle.clone()),
             article: None,
+            input_json: None,
+            artifact_json: None,
             error: None,
             created_at: now,
             updated_at: now,

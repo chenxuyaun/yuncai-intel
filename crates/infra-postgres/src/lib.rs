@@ -329,7 +329,7 @@ impl PostgresStore {
         let rows = sqlx::query(
             "UPDATE workflow_runs
              SET status = 'interrupted', error = $1, updated_at = now()
-             WHERE status IN ('planned', 'collecting', 'decomposing', 'freezing', 'drafting')
+             WHERE status IN ('planned', 'collecting', 'decomposing', 'freezing', 'drafting', 'expanding_prompt', 'generating_images')
              RETURNING id",
         )
         .bind(reason)
@@ -445,9 +445,9 @@ impl PostgresStore {
             .collect();
 
         let run_rows = sqlx::query(
-            "SELECT id, topic_id, objective, status, evidence_bundle_json, article_json,
+            "SELECT id, topic_id, workflow_kind, objective, status, evidence_bundle_json, article_json, input_json, artifact_json,
                     input_tokens, cached_input_tokens, output_tokens, cost_usd, turns_used, tool_calls_used, error, created_at, updated_at
-             FROM workflow_runs WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 20",
+             FROM workflow_runs WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 30",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -472,10 +472,13 @@ impl PostgresStore {
             runs.push(serde_json::json!({
                 "id": rid,
                 "topic_id": r.get::<Uuid, _>("topic_id"),
+                "workflow_kind": r.get::<String, _>("workflow_kind"),
                 "objective": r.get::<String, _>("objective"),
                 "status": r.get::<String, _>("status"),
                 "evidence_bundle": r.get::<Option<serde_json::Value>, _>("evidence_bundle_json"),
                 "article": r.get::<Option<serde_json::Value>, _>("article_json"),
+                "input_json": r.get::<Option<serde_json::Value>, _>("input_json"),
+                "artifact_json": r.get::<Option<serde_json::Value>, _>("artifact_json"),
                 "input_tokens": i_tok,
                 "cached_input_tokens": c_tok,
                 "output_tokens": o_tok,
@@ -1052,12 +1055,15 @@ impl KnowledgeStorePort for PostgresStore {
 
     async fn upsert_run(&self, run: &WorkflowRun) -> Result<(), PortError> {
         sqlx::query(
-            "INSERT INTO workflow_runs (id, tenant_id, topic_id, objective, status, budget_json, evidence_bundle_json, article_json, input_tokens, cached_input_tokens, output_tokens, cost_usd, turns_used, tool_calls_used, error, created_at, updated_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+            "INSERT INTO workflow_runs (id, tenant_id, topic_id, workflow_kind, objective, status, budget_json, evidence_bundle_json, article_json, input_json, artifact_json, input_tokens, cached_input_tokens, output_tokens, cost_usd, turns_used, tool_calls_used, error, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
              ON CONFLICT (id) DO UPDATE SET
+               workflow_kind = EXCLUDED.workflow_kind,
                status = EXCLUDED.status,
                evidence_bundle_json = EXCLUDED.evidence_bundle_json,
                article_json = EXCLUDED.article_json,
+               input_json = EXCLUDED.input_json,
+               artifact_json = EXCLUDED.artifact_json,
                input_tokens = EXCLUDED.input_tokens,
                cached_input_tokens = EXCLUDED.cached_input_tokens,
                output_tokens = EXCLUDED.output_tokens,
@@ -1070,11 +1076,14 @@ impl KnowledgeStorePort for PostgresStore {
         .bind(run.id)
         .bind(run.tenant_id)
         .bind(run.topic_id)
+        .bind(&run.workflow_kind)
         .bind(&run.objective)
         .bind(&run.status)
         .bind(serde_json::to_value(&run.budget).map_err(|e| PortError::Storage(e.to_string()))?)
         .bind(run.evidence_bundle.as_ref().map(|b| serde_json::to_value(b).ok()).flatten())
         .bind(run.article.as_ref().map(|a| serde_json::to_value(a).ok()).flatten())
+        .bind(&run.input_json)
+        .bind(&run.artifact_json)
         .bind(run.usage.input_tokens as i64)
         .bind(run.usage.cached_input_tokens as i64)
         .bind(run.usage.output_tokens as i64)
@@ -1092,7 +1101,7 @@ impl KnowledgeStorePort for PostgresStore {
 
     async fn get_run(&self, run_id: Uuid) -> Result<Option<WorkflowRun>, PortError> {
         let row = sqlx::query(
-            "SELECT id, tenant_id, topic_id, objective, status, budget_json, evidence_bundle_json, article_json,
+            "SELECT id, tenant_id, topic_id, workflow_kind, objective, status, budget_json, evidence_bundle_json, article_json, input_json, artifact_json,
                     input_tokens, cached_input_tokens, output_tokens, cost_usd, turns_used, tool_calls_used, error, created_at, updated_at
              FROM workflow_runs WHERE id = $1",
         )
@@ -1112,6 +1121,7 @@ impl KnowledgeStorePort for PostgresStore {
             id: r.get("id"),
             tenant_id: r.get("tenant_id"),
             topic_id: r.get("topic_id"),
+            workflow_kind: r.get("workflow_kind"),
             objective: r.get("objective"),
             status: r.get("status"),
             budget,
@@ -1125,6 +1135,8 @@ impl KnowledgeStorePort for PostgresStore {
             },
             evidence_bundle,
             article,
+            input_json: r.get("input_json"),
+            artifact_json: r.get("artifact_json"),
             error: r.get("error"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),

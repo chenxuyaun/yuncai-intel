@@ -9,6 +9,7 @@ use domain_core::{
 use infra_model_router::ModelRouter;
 use infra_nats::NatsBus;
 use infra_postgres::PostgresStore;
+use infra_seaweedfs::SeaweedFsStore;
 use ports::{KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
 use shared_kernel::sha256_hex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +27,7 @@ pub(crate) struct OrchestratorHandle {
     pub(crate) pg: Arc<PostgresStore>,
     pub(crate) nats: Arc<NatsBus>,
     pub(crate) router: Arc<ModelRouter>,
+    pub(crate) seaweed: Option<Arc<SeaweedFsStore>>,
     pub(crate) ingestor_url: String,
     pub(crate) tx: broadcast::Sender<AgUiEventFrame>,
     pub(crate) seq: Arc<AtomicU64>,

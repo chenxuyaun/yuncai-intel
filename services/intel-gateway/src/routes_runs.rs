@@ -19,7 +19,8 @@ use contracts_proto::intel::v1::{
 };
 use domain_core::{
     audit_article_citations, insert_markdown_image_after_section, parse_verify_report,
-    AgentCheckpoint, ArticleDraft, REVIEWER_PREFIX,
+    parse_workflow_kind, AgentCheckpoint, ArticleDraft, REVIEWER_PREFIX,
+    WORKFLOW_KIND_IMAGE_BATCH, WORKFLOW_KIND_INTEL_ARTICLE,
 };
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
 use shared_kernel::{default_tenant_id, sha256_hex};
@@ -483,12 +484,72 @@ pub async fn command_overview(State(st): State<GatewayState>) -> impl IntoRespon
     }
 }
 
+pub async fn get_studio_image(
+    State(st): State<GatewayState>,
+    Path((run_id, image_id)): Path<(Uuid, Uuid)>,
+) -> impl IntoResponse {
+    let Some(seaweed) = &st.seaweed else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "seaweedfs not configured").into_response();
+    };
+    let key = format!("{}/studio/{run_id}/{image_id}", default_tenant_id());
+    match seaweed.get_raw_object(&key).await {
+        Ok(bytes) => {
+            let ct = detect_image_content_type(&bytes);
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, ct)],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "studio image not found").into_response(),
+    }
+}
+
+pub async fn list_workflows(State(st): State<GatewayState>) -> impl IntoResponse {
+    let assist_ready = st.router.has_ready_provider(ModelRole::Assist).await;
+    let draft_ready = st.router.has_ready_provider(ModelRole::Draft).await;
+    let image_ready = st.router.has_ready_provider(ModelRole::Image).await;
+    let seaweed_ready = st.seaweed.is_some();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "workflows": [
+                {
+                    "kind": WORKFLOW_KIND_INTEL_ARTICLE,
+                    "label": "情报文章",
+                    "description": "检索采集 → 原文核验 → 冻结证据包 → 流式成稿 → 审校 → Ed25519 签发 → 微信草稿箱",
+                    "ready": draft_ready,
+                    "requires": ["draft", "extract"]
+                },
+                {
+                    "kind": WORKFLOW_KIND_IMAGE_BATCH,
+                    "label": "独立生图",
+                    "description": "提示词扩写（Assist）→ 批量生图（ImageGenPort）→ SeaweedFS 归档与画廊预览",
+                    "ready": image_ready && seaweed_ready,
+                    "expand_ready": assist_ready,
+                    "requires": ["image", "seaweedfs"]
+                }
+            ]
+        })),
+    )
+        .into_response()
+}
+
 #[utoipa::path(post, path = "/api/v1/runs", request_body = CreateRunDto, responses((status = 202)))]
 pub async fn start_run(State(st): State<GatewayState>, Json(body): Json<CreateRunDto>) -> impl IntoResponse {
     let title = body.title.trim().to_string();
     if title.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "选题标题不能为空" }))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "选题标题或画面主题不能为空" }))).into_response();
     }
+    let workflow_kind = match parse_workflow_kind(body.workflow_kind.as_deref().unwrap_or(WORKFLOW_KIND_INTEL_ARTICLE)) {
+        Ok(k) => k,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    };
+    let input_json = body
+        .input
+        .map(|v| serde_json::to_string(&v).unwrap_or_default())
+        .unwrap_or_default();
     let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
         Ok(c) => c,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("连接 orchestrator gRPC 失败：{e}") }))).into_response(),
@@ -508,6 +569,8 @@ pub async fn start_run(State(st): State<GatewayState>, Json(body): Json<CreateRu
             }),
             idempotency_key: Uuid::now_v7().to_string(),
             traceparent: obs_telemetry::new_traceparent(),
+            workflow_kind: workflow_kind.into(),
+            input_json,
         })
         .await;
     match resp {
@@ -516,6 +579,7 @@ pub async fn start_run(State(st): State<GatewayState>, Json(body): Json<CreateRu
             (StatusCode::ACCEPTED, Json(serde_json::json!({
                 "run_id": inner.run_id,
                 "topic_id": inner.topic_id,
+                "workflow_kind": workflow_kind,
                 "status": inner.status
             }))).into_response()
         }
@@ -749,6 +813,12 @@ pub async fn retry_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>)
                 }),
                 idempotency_key: Uuid::now_v7().to_string(),
                 traceparent: obs_telemetry::new_traceparent(),
+                workflow_kind: run.workflow_kind.clone(),
+                input_json: run
+                    .input_json
+                    .as_ref()
+                    .map(|v| serde_json::to_string(v).unwrap_or_default())
+                    .unwrap_or_default(),
             })
             .await
         {

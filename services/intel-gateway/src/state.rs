@@ -61,6 +61,10 @@ pub struct CreateRunDto {
     pub query: Option<String>,
     pub objective: Option<String>,
     pub max_sources: Option<u32>,
+    #[serde(default)]
+    pub workflow_kind: Option<String>,
+    #[serde(default)]
+    pub input: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

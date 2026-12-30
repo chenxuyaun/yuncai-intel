@@ -304,17 +304,81 @@ pub struct AgentCheckpoint {
     pub created_at: DateTime<Utc>,
 }
 
+pub const WORKFLOW_KIND_INTEL_ARTICLE: &str = "intel_article";
+pub const WORKFLOW_KIND_IMAGE_BATCH: &str = "image_batch";
+
+pub fn default_workflow_kind() -> String {
+    WORKFLOW_KIND_INTEL_ARTICLE.into()
+}
+
+pub fn parse_workflow_kind(raw: &str) -> Result<&'static str, String> {
+    match raw.trim() {
+        "" | WORKFLOW_KIND_INTEL_ARTICLE => Ok(WORKFLOW_KIND_INTEL_ARTICLE),
+        WORKFLOW_KIND_IMAGE_BATCH => Ok(WORKFLOW_KIND_IMAGE_BATCH),
+        other => Err(format!("未知工作流类型：{other}（目前支持 intel_article、image_batch）")),
+    }
+}
+
+/// Pure input contract for the `image_batch` studio workflow.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ImageBatchInput {
+    pub prompt: String,
+    #[serde(default = "default_image_count")]
+    pub count: u32,
+    #[serde(default = "default_image_size")]
+    pub size: String,
+    #[serde(default)]
+    pub style_hint: Option<String>,
+    #[serde(default = "default_expand_prompt")]
+    pub expand_prompt: bool,
+}
+
+fn default_image_count() -> u32 {
+    1
+}
+
+fn default_image_size() -> String {
+    "1024x576".into()
+}
+
+fn default_expand_prompt() -> bool {
+    true
+}
+
+impl ImageBatchInput {
+    pub fn normalized(mut self) -> Self {
+        self.prompt = self.prompt.trim().to_string();
+        self.count = self.count.clamp(1, 4);
+        let s = self.size.trim();
+        self.size = match s {
+            "1024x576" | "1024x1024" | "900x383" | "1280x544" | "576x1024" => s.to_string(),
+            _ => default_image_size(),
+        };
+        self.style_hint = self
+            .style_hint
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty());
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WorkflowRun {
     pub id: Uuid,
     pub tenant_id: Uuid,
     pub topic_id: Uuid,
+    #[serde(default = "default_workflow_kind")]
+    pub workflow_kind: String,
     pub objective: String,
     pub status: String,
     pub budget: BudgetPolicy,
     pub usage: BudgetUsage,
     pub evidence_bundle: Option<FrozenEvidenceBundle>,
     pub article: Option<ArticleDraft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_json: Option<serde_json::Value>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -596,6 +660,27 @@ pub fn chunk_text_utf8(tenant_id: Uuid, document_id: Uuid, text: &str, max_chars
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_workflow_kind_and_normalizes_image_batch_input() {
+        assert_eq!(parse_workflow_kind("").unwrap(), WORKFLOW_KIND_INTEL_ARTICLE);
+        assert_eq!(parse_workflow_kind("intel_article").unwrap(), WORKFLOW_KIND_INTEL_ARTICLE);
+        assert_eq!(parse_workflow_kind("image_batch").unwrap(), WORKFLOW_KIND_IMAGE_BATCH);
+        assert!(parse_workflow_kind("unknown_flow").is_err());
+
+        let normalized = ImageBatchInput {
+            prompt: "  赛博风格咖啡馆  ".into(),
+            count: 99,
+            size: "invalid".into(),
+            style_hint: Some("   ".into()),
+            expand_prompt: true,
+        }
+        .normalized();
+        assert_eq!(normalized.prompt, "赛博风格咖啡馆");
+        assert_eq!(normalized.count, 4);
+        assert_eq!(normalized.size, "1024x576");
+        assert_eq!(normalized.style_hint, None);
+    }
 
     #[test]
     fn short_snippets_are_not_falsely_deduplicated_by_simhash() {

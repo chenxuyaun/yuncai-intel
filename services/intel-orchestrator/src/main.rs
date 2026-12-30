@@ -1,5 +1,6 @@
 mod pipeline;
 mod service;
+mod workflows;
 
 use contracts_proto::intel::v1::orchestrator_service_server::OrchestratorServiceServer;
 use infra_model_router::ModelRouter;

@@ -26,6 +26,8 @@ message StartWorkflowRequest {
   BudgetPolicy budget = 6;
   string idempotency_key = 7;
   string traceparent = 8;
+  string workflow_kind = 9;
+  string input_json = 10;
 }
 
 message StartWorkflowResponse {

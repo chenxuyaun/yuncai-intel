@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { extractDraftModelLabel } from './utils/traceHelpers';
 import {
+  IMAGE_BATCH_EDGES,
+  IMAGE_BATCH_LANES,
+  IMAGE_BATCH_NODES,
+  type WorkflowKind,
+} from './data/workflowCatalog';
+import { StudioImagePanel } from './components/StudioImagePanel';
+import {
   Background,
   BackgroundVariant,
   Controls,
@@ -163,6 +170,11 @@ export default function App() {
   // Assistant & settings drawers
   const [asstOpen, setAsstOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [newRunKind, setNewRunKind] = useState<WorkflowKind>('intel_article');
+  const [imgCount, setImgCount] = useState(2);
+  const [imgSize, setImgSize] = useState('1024x576');
+  const [imgStyle, setImgStyle] = useState('');
+  const [imgExpand, setImgExpand] = useState(true);
   const [chatMsgs, setChatMsgs] = useState<ChatMsg[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [chatSearch, setChatSearch] = useState(false);
@@ -289,7 +301,15 @@ export default function App() {
     const rawS = trace?.nats?.streams?.find((s) => s.name === 'STREAM_RAW');
     const con = rawS?.consumers?.[0];
     const natsBusy = (con?.num_pending ?? 0) > 0 || (con?.num_ack_pending ?? 0) > 0;
-    const runBusy = ['planned', 'collecting', 'decomposing', 'freezing', 'drafting'].includes(trace?.run.status ?? '');
+    const runBusy = [
+      'planned',
+      'collecting',
+      'decomposing',
+      'freezing',
+      'drafting',
+      'expanding_prompt',
+      'generating_images',
+    ].includes(trace?.run.status ?? '');
     if (!natsBusy && !runBusy) return;
     const t = window.setTimeout(() => {
       void fetchTrace(activeRunId);
@@ -342,6 +362,10 @@ export default function App() {
     [trace]
   );
 
+  const isImageRun = trace?.run.workflow_kind === 'image_batch';
+  const activeNodesDef = isImageRun ? IMAGE_BATCH_NODES : ARCH_NODES;
+  const activeEdgesDef = isImageRun ? IMAGE_BATCH_EDGES : ARCH_EDGES;
+
   // Real 1->N fan-out matrix squares for intel-decomposer
   const decomposerFanout = useMemo<FanoutSquare[]>(() => {
     if (!trace || trace.snapshots.length === 0) return [];
@@ -377,16 +401,29 @@ export default function App() {
     return { signedHash, currentHash: art.article_sha256 };
   }, [trace]);
 
-  // Compute honest runtime statuses for all 12 nodes
+  // Compute honest runtime statuses for active workflow nodes
   const nodeStatuses = useMemo<Record<string, RuntimeStatus>>(() => {
     const out: Record<string, RuntimeStatus> = {};
-    for (const n of ARCH_NODES) out[n.id] = 'idle';
+    for (const n of activeNodesDef) out[n.id] = 'idle';
     if (!trace) {
       out.gateway = health?.ok ? 'done' : 'idle';
       out.nats = 'idle';
       return out;
     }
     const st = trace.run.status;
+    if (isImageRun) {
+      const hasExpandCp = trace.checkpoints.some((cp) => cp.node_name === 'expand_prompt');
+      const hasGenCp = trace.checkpoints.some((cp) => cp.node_name === 'generate_images');
+      const imgCount = Array.isArray((trace.run.artifact_json as { images?: unknown[] } | null)?.images)
+        ? ((trace.run.artifact_json as { images: unknown[] }).images.length)
+        : 0;
+      out.gateway = health?.ok ? 'done' : 'error';
+      out.orchestrator = st === 'failed' || st === 'interrupted' ? 'error' : st === 'planned' ? 'active' : 'done';
+      out['prompt-expand'] = hasExpandCp ? 'done' : st === 'expanding_prompt' ? 'active' : st === 'completed' ? 'skipped' : 'idle';
+      out['image-gen'] = hasGenCp ? 'done' : st === 'generating_images' ? 'active' : st === 'failed' || st === 'interrupted' ? 'error' : 'idle';
+      out['seaweedfs-studio'] = imgCount > 0 ? 'done' : st === 'completed' ? 'done' : 'idle';
+      return out;
+    }
     const c = trace.counts;
     const forkSkip = isForkRun && trace.checkpoints.every((cp) => cp.node_name !== 'collect');
 
@@ -419,7 +456,7 @@ export default function App() {
             : 'idle';
     out['wechat-draft'] = st === 'draft_pushed' ? 'done' : 'idle';
     return out;
-  }, [trace, health, isForkRun]);
+  }, [trace, health, isForkRun, isImageRun, activeNodesDef]);
 
   const nodeMetric = useCallback(
     (id: string): string => {
@@ -471,6 +508,18 @@ export default function App() {
               : `审计链 ${trace.audits.length} 条`;
         case 'wechat-draft':
           return r.status === 'draft_pushed' ? '已写入草稿箱' : '未推送 · 仅 draft/add';
+        case 'prompt-expand': {
+          const x = cp('expand_prompt');
+          return x ? `${(x.latency_ms / 1000).toFixed(2)}s` : r.status === 'completed' ? '已跳过' : '待执行';
+        }
+        case 'image-gen': {
+          const x = cp('generate_images');
+          return x ? `${(x.latency_ms / 1000).toFixed(2)}s` : 'ImageGenPort';
+        }
+        case 'seaweedfs-studio': {
+          const imgs = (r.artifact_json as { images?: unknown[] } | null)?.images;
+          return Array.isArray(imgs) && imgs.length > 0 ? `${imgs.length} 张已归档` : '待归档';
+        }
         default:
           return '—';
       }
@@ -480,11 +529,15 @@ export default function App() {
 
   // Build React Flow nodes & edges
   const flowNodes = useMemo<Node[]>(() => {
-    const laneInnerW = 4 * CARD_W + 3 * CARD_GAP_X + LANE_PAD_X * 2;
+    const laneCols = isImageRun ? 3 : 4;
+    const laneInnerW = laneCols * CARD_W + (laneCols - 1) * CARD_GAP_X + LANE_PAD_X * 2;
     const totalLaneW = LANE_RAIL_W + laneInnerW;
     const rowH = showAdr ? 256 : LANE_H;
 
-    const lanes: Node[] = LANES.map((lane, i) => ({
+    const lanesSource = isImageRun
+      ? IMAGE_BATCH_LANES.map((l) => ({ id: l.tag, ...l }))
+      : LANES;
+    const lanes: Node[] = lanesSource.map((lane, i) => ({
       id: `lane-${lane.id}`,
       type: 'laneNode',
       position: { x: 0, y: i * (rowH + LANE_GAP_Y) },
@@ -498,8 +551,8 @@ export default function App() {
       } satisfies LaneNodeData,
     }));
 
-    const focusId = walkIdx !== null ? WALKTHROUGH_STEPS[walkIdx]?.nodeId : null;
-    const cards: Node[] = ARCH_NODES.map((def) => {
+    const focusId = !isImageRun && walkIdx !== null ? WALKTHROUGH_STEPS[walkIdx]?.nodeId : null;
+    const cards: Node[] = activeNodesDef.map((def) => {
       const yBase = def.row * (rowH + LANE_GAP_Y) + LANE_PAD_Y;
       const x = LANE_RAIL_W + LANE_PAD_X + def.col * (CARD_W + CARD_GAP_X);
       const dimmed = focusId !== null && focusId !== def.id;
@@ -515,17 +568,17 @@ export default function App() {
           showAdr,
           dimmed,
           focused: focusId === def.id,
-          fanout: def.id === 'decomposer' ? decomposerFanout : undefined,
-          approvalInvalidated: def.id === 'ed25519' ? Boolean(approvalInvalidated) : false,
+          fanout: !isImageRun && def.id === 'decomposer' ? decomposerFanout : undefined,
+          approvalInvalidated: !isImageRun && def.id === 'ed25519' ? Boolean(approvalInvalidated) : false,
         } satisfies ArchNodeData,
       };
     });
 
     return [...lanes, ...cards];
-  }, [nodeMetric, nodeStatuses, selectedNodeId, showAdr, walkIdx, decomposerFanout, approvalInvalidated]);
+  }, [nodeMetric, nodeStatuses, selectedNodeId, showAdr, walkIdx, decomposerFanout, approvalInvalidated, isImageRun, activeNodesDef]);
 
   const flowEdges = useMemo<Edge[]>(() => {
-    const list: Edge[] = ARCH_EDGES.map((e) => {
+    const list: Edge[] = activeEdgesDef.map((e) => {
       const stFrom = nodeStatuses[e.from];
       const stTo = nodeStatuses[e.to];
       const isSkipped = stTo === 'skipped' || stFrom === 'skipped';
@@ -567,7 +620,7 @@ export default function App() {
     });
 
     // Zero-cost fork bypass edge (routes cleanly in swimlane gap)
-    if (isForkRun) {
+    if (!isImageRun && isForkRun) {
       list.push({
         id: 'fork-bypass',
         source: 'orchestrator',
@@ -587,11 +640,11 @@ export default function App() {
       });
     }
     return list;
-  }, [animatePulse, isForkRun, nodeStatuses, approvalInvalidated]);
+  }, [animatePulse, isForkRun, isImageRun, activeEdgesDef, nodeStatuses, approvalInvalidated]);
 
   const selectedNode = useMemo(
-    () => (selectedNodeId ? ARCH_NODES.find((n) => n.id === selectedNodeId) ?? null : null),
-    [selectedNodeId]
+    () => (selectedNodeId ? activeNodesDef.find((n) => n.id === selectedNodeId) ?? null : null),
+    [selectedNodeId, activeNodesDef]
   );
 
   const searchResults = useMemo(() => {
@@ -612,17 +665,35 @@ export default function App() {
     setBusy(true);
     setError(null);
     try {
+      const payload =
+        newRunKind === 'image_batch'
+          ? {
+              title: topicInput.trim(),
+              workflow_kind: 'image_batch',
+              input: {
+                prompt: topicInput.trim(),
+                count: imgCount,
+                size: imgSize,
+                style_hint: imgStyle.trim() || undefined,
+                expand_prompt: imgExpand,
+              },
+            }
+          : { title: topicInput.trim(), workflow_kind: 'intel_article', max_sources: 5 };
       const res = await fetch('/api/v1/runs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: topicInput.trim(), max_sources: 5 }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       setActiveRunId(data.run_id);
       setTopicInput('');
       setNewRunOpen(false);
-      setNotice('已启动 4 服务真分布式采集分析任务');
+      setNotice(
+        newRunKind === 'image_batch'
+          ? `已启动独立生图工作流（${imgCount} 张 · ${imgSize}）`
+          : '已启动 4 服务真分布式采集分析任务'
+      );
       await fetchOverview();
     } catch (e) {
       setError(e instanceof Error ? e.message : '启动失败');
@@ -868,7 +939,7 @@ export default function App() {
             {trace ? `${trace.run.status}` : '待载入任务'}
           </span>
           <span className="sub-sep">·</span>
-          <span className="sub-stat">12 节点 · 11 条链路</span>
+          <span className="sub-stat">{isImageRun ? 'image_batch · 5 节点' : '12 节点 · 11 条链路'}</span>
           {runs.length > 0 && (
             <select
               className="run-select"
@@ -877,10 +948,12 @@ export default function App() {
               aria-label="选择运行任务"
             >
               {runs.map((r) => {
+                const isImg = r.workflow_kind === 'image_batch';
                 const isFork = r.checkpoints?.some((c) => c.node_name === 'fork_from_bundle');
+                const tag = isImg ? '[生图] ' : isFork ? '[分叉] ' : '[主运行] ';
                 return (
                   <option key={r.id} value={r.id}>
-                    {isFork ? '[分叉] ' : '[主运行] '}
+                    {tag}
                     {r.id.slice(0, 8)} · {r.objective.slice(0, 22)}
                   </option>
                 );
@@ -1033,7 +1106,14 @@ export default function App() {
           )}
         </div>
 
-        {selectedNode && lens !== 'crates' && (
+        {isImageRun && trace && lens !== 'crates' ? (
+          <StudioImagePanel
+            trace={trace}
+            busy={busy}
+            onRetry={(rid) => void handleRetryRun(rid)}
+            onNotice={setNotice}
+          />
+        ) : selectedNode && lens !== 'crates' && (
           <NodeInspector
             node={selectedNode}
             status={nodeStatuses[selectedNode.id]}
@@ -1113,8 +1193,24 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setNewRunOpen(false)}>
           <div className="newrun-modal" onClick={(e) => e.stopPropagation()}>
             <div className="diff-head">
-              <h2>发起新选题（4 服务真实运行）</h2>
+              <h2>发起新任务（可插拔工作流）</h2>
               <button type="button" className="icon-btn" onClick={() => setNewRunOpen(false)}><X size={18} /></button>
+            </div>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
+              <button
+                type="button"
+                className={`tool-btn ${newRunKind === 'intel_article' ? 'active' : ''}`}
+                onClick={() => setNewRunKind('intel_article')}
+              >
+                情报文章（intel_article）
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${newRunKind === 'image_batch' ? 'active' : ''}`}
+                onClick={() => setNewRunKind('image_batch')}
+              >
+                独立生图（image_batch）
+              </button>
             </div>
             <input
               autoFocus
@@ -1124,12 +1220,49 @@ export default function App() {
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void handleLaunch();
               }}
-              placeholder="例如：2026 Rust AI 智能体可靠性与成本架构趋势"
+              placeholder={
+                newRunKind === 'image_batch'
+                  ? '描述画面主题，例如：晨雾中的极简木质书房，自然光透进百叶窗'
+                  : '例如：2026 Rust AI 智能体可靠性与成本架构趋势'
+              }
             />
+            {newRunKind === 'image_batch' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    张数
+                    <select className="run-select" value={imgCount} onChange={(e) => setImgCount(Number(e.target.value))}>
+                      {[1, 2, 3, 4].map((n) => (
+                        <option key={n} value={n}>{n} 张</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    尺寸
+                    <select className="run-select" value={imgSize} onChange={(e) => setImgSize(e.target.value)}>
+                      <option value="1024x576">1024×576 (16:9)</option>
+                      <option value="1024x1024">1024×1024 (1:1)</option>
+                      <option value="900x383">900×383 (公众号封面)</option>
+                      <option value="576x1024">576×1024 (9:16)</option>
+                    </select>
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={imgExpand} onChange={(e) => setImgExpand(e.target.checked)} />
+                    AI 扩写提示词
+                  </label>
+                </div>
+                <input
+                  className="insp-input"
+                  value={imgStyle}
+                  onChange={(e) => setImgStyle(e.target.value)}
+                  placeholder="可选风格偏好（如：胶片质感 / 瑞士极简插画 / 等距轴测）"
+                />
+              </div>
+            )}
             <div className="insp-btn-row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="tool-btn" onClick={() => setNewRunOpen(false)}>取消</button>
               <button type="button" className="btn-blue" disabled={busy || !topicInput.trim()} onClick={() => void handleLaunch()}>
-                {busy ? '启动中…' : '启动分布式任务'}
+                {busy ? '启动中…' : newRunKind === 'image_batch' ? '启动生图工作流' : '启动分布式任务'}
               </button>
             </div>
           </div>
