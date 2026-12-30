@@ -607,9 +607,22 @@ async fn draft_and_audit(
         created_at: Utc::now(),
     };
     run.article = Some(article.clone());
+    let model_tag = format!(
+        "{}/{}{}{}",
+        llm_resp.provider_id,
+        llm_resp.model,
+        if llm_resp.used_fallback { " [fallback]" } else { "" },
+        if llm_resp.pricing_unknown { " [未定价]" } else { "" },
+    );
     record_checkpoint(
         h, run, branch_id, parent_cp, "draft_and_review",
-        format!("成稿 {} 字，合法引用 {}，虚构引用 {}", article.markdown.chars().count(), audit.valid_refs.len(), audit.invalid_refs.len()),
+        format!(
+            "成稿 {} 字，合法引用 {}，虚构引用 {} · 模型 {}",
+            article.markdown.chars().count(),
+            audit.valid_refs.len(),
+            audit.invalid_refs.len(),
+            model_tag
+        ),
         llm_resp.input_tokens as i64, llm_resp.cached_input_tokens as i64, llm_resp.output_tokens as i64, llm_resp.cost_usd, t2.elapsed().as_millis() as i64,
     ).await;
 

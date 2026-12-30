@@ -1,3 +1,4 @@
+pub mod anthropic;
 pub mod catalog;
 pub mod openai_compat;
 pub mod pricing;
@@ -166,5 +167,59 @@ mod tests {
         // Verifies router tried p1 then fell through to p2 before returning p2's error.
         assert!(err.to_string().contains("[p2]"), "expected fallback error from p2, got: {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anthropic_adapter_parses_blocks_and_cache_read_pricing() {
+        let spec = ModelSpec {
+            id: "claude-3-7-sonnet-latest".into(),
+            name: "Claude 3.7 Sonnet".into(),
+            purpose: "chat".into(),
+            enabled: true,
+            input_usd_per_1m: Some(3.0),
+            cached_input_usd_per_1m: Some(0.3),
+            output_usd_per_1m: Some(15.0),
+        };
+        let payload = anthropic::AnthropicEndpoint::build_payload(
+            &spec.id,
+            &LlmRequest {
+                role: ModelRole::Draft,
+                static_system_prefix: "sys".into(),
+                user_prompt: "hello".into(),
+                temperature: 0.4,
+                json_mode: true,
+                prefer_pro: false,
+            },
+            false,
+        );
+        assert_eq!(payload["model"], "claude-3-7-sonnet-latest");
+        assert!(payload["system"].as_str().unwrap().contains("JSON"));
+
+        let data = serde_json::json!({
+            "model": "claude-3-7-sonnet-20250219",
+            "content": [
+                { "type": "text", "text": "{\"ok\":" },
+                { "type": "text", "text": "true}" }
+            ],
+            "usage": {
+                "input_tokens": 500_000,
+                "cache_read_input_tokens": 500_000,
+                "output_tokens": 100_000
+            }
+        });
+        let resp = anthropic::AnthropicEndpoint::parse_message_response(
+            "prov-anthropic",
+            &spec.id,
+            Some(&spec),
+            &data,
+            240,
+        );
+        assert_eq!(resp.content, "{\"ok\":true}");
+        assert_eq!(resp.model, "claude-3-7-sonnet-20250219");
+        assert_eq!(resp.input_tokens, 1_000_000);
+        assert_eq!(resp.cached_input_tokens, 500_000);
+        assert!(!resp.pricing_unknown);
+        // 0.5M * $3 + 0.5M * $0.3 + 0.1M * $15 = 1.5 + 0.15 + 1.5 = $3.15
+        assert!((resp.cost_usd - 3.15).abs() < 1e-9);
     }
 }

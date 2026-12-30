@@ -1,6 +1,6 @@
 # ADR-001：模型中心与跨服务热路由架构
 
-- **状态**：Implemented（P0+P1 已落地并实测；P2 待规划）
+- **状态**：Implemented（P0+P1+P2 核心能力已落地并实测；可选 `0002_model_center.sql` 迁 PG18 留待多机容器部署）
 - **范围**：`apps/yuncai-intel`（17 crates / 4 microservices，不改动父仓 `yuncai`）
 - **前置基线**：`181740f`（已完成 `SettingsDrawer`、`settings.rs` 目录管理与服务端 `/models` 探测）
 

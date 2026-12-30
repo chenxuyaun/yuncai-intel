@@ -1,3 +1,4 @@
+use crate::anthropic::AnthropicEndpoint;
 use crate::catalog::{
     file_mtime, load_catalog_from_disk, resolve_env_path, resolve_env_secret,
     resolve_providers_path, role_key, ConfigUpdatedEvent, ModelCatalogV2, ModelSpec,
@@ -39,9 +40,61 @@ impl BreakerState {
     }
 }
 
+enum ProviderEndpoint {
+    OpenAi(OpenAiCompatEndpoint),
+    Anthropic(AnthropicEndpoint),
+}
+
+impl ProviderEndpoint {
+    fn provider_id(&self) -> &str {
+        match self {
+            Self::OpenAi(ep) => &ep.provider_id,
+            Self::Anthropic(ep) => &ep.provider_id,
+        }
+    }
+
+    async fn complete(
+        &self,
+        model_id: &str,
+        spec: Option<&ModelSpec>,
+        req: &LlmRequest,
+    ) -> Result<LlmResponse, PortError> {
+        match self {
+            Self::OpenAi(ep) => ep.complete(model_id, spec, req).await,
+            Self::Anthropic(ep) => ep.complete(model_id, spec, req).await,
+        }
+    }
+
+    async fn complete_stream(
+        &self,
+        model_id: &str,
+        spec: Option<&ModelSpec>,
+        req: &LlmRequest,
+        on_delta: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<LlmResponse, (PortError, bool)> {
+        match self {
+            Self::OpenAi(ep) => ep.complete_stream(model_id, spec, req, on_delta).await,
+            Self::Anthropic(ep) => ep.complete_stream(model_id, spec, req, on_delta).await,
+        }
+    }
+
+    async fn generate_image(
+        &self,
+        model_id: &str,
+        req: &ImageGenRequest,
+    ) -> Result<ImageGenResult, PortError> {
+        match self {
+            Self::OpenAi(ep) => ep.generate_image(model_id, req).await,
+            Self::Anthropic(_) => Err(PortError::MissingConfig(
+                "Anthropic 协议不支持图像生成接口，请改用 OpenAI 兼容生图通道".into(),
+            )),
+        }
+    }
+}
+
 struct RegistrySnapshot {
     catalog: ModelCatalogV2,
-    endpoints: HashMap<String, Arc<OpenAiCompatEndpoint>>,
+    endpoints: HashMap<String, Arc<ProviderEndpoint>>,
     last_mtime: Option<SystemTime>,
 }
 
@@ -59,14 +112,15 @@ impl RegistrySnapshot {
             if key.is_empty() && !is_local {
                 continue;
             }
-            if let Ok(ep) = OpenAiCompatEndpoint::new(
-                p.id.clone(),
-                p.base_url.clone(),
-                key,
-                p.qps_limit,
-                p.timeout_secs,
-            ) {
-                endpoints.insert(p.id.clone(), Arc::new(ep));
+            let ep = if p.protocol == "anthropic" {
+                AnthropicEndpoint::new(p.id.clone(), p.base_url.clone(), key, p.qps_limit, p.timeout_secs)
+                    .map(ProviderEndpoint::Anthropic)
+            } else {
+                OpenAiCompatEndpoint::new(p.id.clone(), p.base_url.clone(), key, p.qps_limit, p.timeout_secs)
+                    .map(ProviderEndpoint::OpenAi)
+            };
+            if let Ok(built) = ep {
+                endpoints.insert(p.id.clone(), Arc::new(built));
             }
         }
         let last_mtime = file_mtime(&resolve_providers_path(root));
@@ -77,7 +131,7 @@ impl RegistrySnapshot {
         }
     }
 
-    fn resolve_chain(&self, role: ModelRole) -> Vec<(Arc<OpenAiCompatEndpoint>, String, Option<ModelSpec>)> {
+    fn resolve_chain(&self, role: ModelRole) -> Vec<(Arc<ProviderEndpoint>, String, Option<ModelSpec>)> {
         let targets: Vec<RoleTarget> = self
             .catalog
             .role_bindings
@@ -260,19 +314,19 @@ impl LlmPort for ModelRouter {
         let mut last_err = None;
         for (idx, (ep, model_id, spec)) in chain.iter().enumerate() {
             // Skip open circuit breaker unless this is the very last candidate.
-            if self.is_breaker_open(&ep.provider_id).await && idx + 1 < chain.len() {
-                tracing::warn!(provider = %ep.provider_id, model = %model_id, "skipping breaker-open provider");
+            if self.is_breaker_open(ep.provider_id()).await && idx + 1 < chain.len() {
+                tracing::warn!(provider = %ep.provider_id(), model = %model_id, "skipping breaker-open provider");
                 continue;
             }
             match ep.complete(model_id, spec.as_ref(), &req).await {
                 Ok(mut resp) => {
-                    self.record_ok(&ep.provider_id).await;
+                    self.record_ok(ep.provider_id()).await;
                     resp.used_fallback = idx > 0;
                     return Ok(resp);
                 }
                 Err(e) => {
-                    self.record_err(&ep.provider_id).await;
-                    tracing::warn!(provider = %ep.provider_id, model = %model_id, error = %e, "LLM candidate failed, trying fallback");
+                    self.record_err(ep.provider_id()).await;
+                    tracing::warn!(provider = %ep.provider_id(), model = %model_id, error = %e, "LLM candidate failed, trying fallback");
                     last_err = Some(e);
                 }
             }
@@ -294,22 +348,22 @@ impl LlmPort for ModelRouter {
         }
         let mut last_err = None;
         for (idx, (ep, model_id, spec)) in chain.iter().enumerate() {
-            if self.is_breaker_open(&ep.provider_id).await && idx + 1 < chain.len() {
+            if self.is_breaker_open(ep.provider_id()).await && idx + 1 < chain.len() {
                 continue;
             }
             match ep.complete_stream(model_id, spec.as_ref(), &req, on_delta).await {
                 Ok(mut resp) => {
-                    self.record_ok(&ep.provider_id).await;
+                    self.record_ok(ep.provider_id()).await;
                     resp.used_fallback = idx > 0;
                     return Ok(resp);
                 }
                 Err((e, emitted_any)) => {
-                    self.record_err(&ep.provider_id).await;
+                    self.record_err(ep.provider_id()).await;
                     if emitted_any {
                         // Never stitch two different models' partial outputs together.
                         return Err(e);
                     }
-                    tracing::warn!(provider = %ep.provider_id, model = %model_id, error = %e, "stream failed before first token, trying fallback");
+                    tracing::warn!(provider = %ep.provider_id(), model = %model_id, error = %e, "stream failed before first token, trying fallback");
                     last_err = Some(e);
                 }
             }
@@ -329,17 +383,17 @@ impl ImageGenPort for ModelRouter {
         }
         let mut last_err = None;
         for (idx, (ep, model_id, _)) in chain.iter().enumerate() {
-            if self.is_breaker_open(&ep.provider_id).await && idx + 1 < chain.len() {
+            if self.is_breaker_open(ep.provider_id()).await && idx + 1 < chain.len() {
                 continue;
             }
             match ep.generate_image(model_id, &req).await {
                 Ok(res) => {
-                    self.record_ok(&ep.provider_id).await;
+                    self.record_ok(ep.provider_id()).await;
                     return Ok(res);
                 }
                 Err(e) => {
-                    self.record_err(&ep.provider_id).await;
-                    tracing::warn!(provider = %ep.provider_id, model = %model_id, error = %e, "image gen candidate failed");
+                    self.record_err(ep.provider_id()).await;
+                    tracing::warn!(provider = %ep.provider_id(), model = %model_id, error = %e, "image gen candidate failed");
                     last_err = Some(e);
                 }
             }

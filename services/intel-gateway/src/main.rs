@@ -278,7 +278,12 @@ async fn probe_provider_handler(
         format!("{base}/models")
     };
     let mut req = st.http.get(&url).timeout(Duration::from_secs(10));
-    if let Some(k) = effective_key {
+    if body.protocol == "anthropic" {
+        req = req.header("anthropic-version", "2023-06-01");
+        if let Some(k) = effective_key {
+            req = req.header("x-api-key", k);
+        }
+    } else if let Some(k) = effective_key {
         req = req.bearer_auth(k);
     }
     match req.send().await {

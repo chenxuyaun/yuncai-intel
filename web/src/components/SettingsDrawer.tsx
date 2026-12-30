@@ -9,7 +9,25 @@ interface ModelEntry {
   name: string;
   purpose: ModelPurpose;
   enabled: boolean;
+  input_usd_per_1m?: number | null;
+  cached_input_usd_per_1m?: number | null;
+  output_usd_per_1m?: number | null;
 }
+
+interface RoleTarget {
+  provider_id: string;
+  model_id: string;
+}
+
+type RoleKey = 'extract' | 'draft' | 'verify' | 'assist' | 'image';
+
+const ROLE_META: { key: RoleKey; label: string; desc: string; purpose: 'chat' | 'image' }[] = [
+  { key: 'extract', label: '解构抽取', desc: 'intel-decomposer 结构化提取', purpose: 'chat' },
+  { key: 'draft', label: '流式主笔', desc: 'intel-orchestrator 长文成稿', purpose: 'chat' },
+  { key: 'verify', label: '矛盾核验', desc: '逐句核验 / 推理审查', purpose: 'chat' },
+  { key: 'assist', label: '助手派生', desc: 'intel-gateway 问答与改写', purpose: 'chat' },
+  { key: 'image', label: '封面生图', desc: 'ImageGenPort 封面渲染', purpose: 'image' },
+];
 
 interface ProviderEntry {
   id: string;
@@ -109,6 +127,10 @@ interface Props {
 
 export function SettingsDrawer({ onClose, onUpdated }: Props) {
   const [providers, setProviders] = useState<ProviderEntry[]>([]);
+  const [roleBindings, setRoleBindings] = useState<Record<string, RoleTarget[]>>({});
+  const [configVersion, setConfigVersion] = useState<number>(0);
+  const [rolesOpen, setRolesOpen] = useState(false);
+  const [savingRoles, setSavingRoles] = useState(false);
   const [wechat, setWechat] = useState<WeChatView | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>('prov-muse2api');
   const [showAdvanced, setShowAdvanced] = useState(true);
@@ -157,6 +179,8 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
       const d = await res.json();
       const list: ProviderEntry[] = d.providers ?? [];
       setProviders(list);
+      setRoleBindings(d.role_bindings ?? {});
+      setConfigVersion(typeof d.config_version === 'number' ? d.config_version : 0);
       setWechat(d.wechat ?? null);
       setWxThumb(d.wechat?.default_thumb_media_id ?? '');
       const target = list.find((x) => x.id === expandedId) ?? list[0];
@@ -200,6 +224,8 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
       setProviders(d.providers);
+      if (d.settings?.role_bindings) setRoleBindings(d.settings.role_bindings);
+      if (typeof d.config_version === 'number') setConfigVersion(d.config_version);
       setKeyInput('');
       setNotes((prev) => ({ ...prev, [provider.id]: { ok: true, text: d.message } }));
       onUpdated();
@@ -232,6 +258,8 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
     if (res.ok) {
       const d = await res.json();
       setProviders(d.providers);
+      if (d.settings?.role_bindings) setRoleBindings(d.settings.role_bindings);
+      if (typeof d.config_version === 'number') setConfigVersion(d.config_version);
       if (expandedId === id) setExpandedId(null);
       setConfirmDeleteId(null);
       onUpdated();
@@ -358,6 +386,69 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
     }
   };
 
+  const modelChoicesFor = (purpose: 'chat' | 'image') =>
+    providers.flatMap((p) =>
+      p.models
+        .filter((m) => m.enabled && m.purpose === purpose)
+        .map((m) => ({
+          value: `${p.id}::${m.id}`,
+          label: `${p.display_name} / ${m.id}`,
+          target: { provider_id: p.id, model_id: m.id } as RoleTarget,
+        }))
+    );
+
+  const encodeTarget = (t?: RoleTarget) => (t ? `${t.provider_id}::${t.model_id}` : '');
+  const decodeTarget = (v: string): RoleTarget | null => {
+    if (!v) return null;
+    const idx = v.indexOf('::');
+    if (idx <= 0) return null;
+    return { provider_id: v.slice(0, idx), model_id: v.slice(idx + 2) };
+  };
+
+  const updateRoleSlot = (role: RoleKey, slot: 0 | 1, rawValue: string) => {
+    setRoleBindings((prev) => {
+      const cur = [...(prev[role] ?? [])];
+      const decoded = decodeTarget(rawValue);
+      if (slot === 0) {
+        const next: RoleTarget[] = [];
+        if (decoded) next.push(decoded);
+        if (cur[1] && (!decoded || cur[1].provider_id !== decoded.provider_id || cur[1].model_id !== decoded.model_id)) {
+          next.push(cur[1]);
+        }
+        return { ...prev, [role]: next };
+      }
+      const next: RoleTarget[] = cur[0] ? [cur[0]] : [];
+      if (decoded && (!cur[0] || cur[0].provider_id !== decoded.provider_id || cur[0].model_id !== decoded.model_id)) {
+        next.push(decoded);
+      }
+      return { ...prev, [role]: next };
+    });
+  };
+
+  const handleSaveRoles = async () => {
+    setSavingRoles(true);
+    try {
+      const res = await fetch('/api/v1/settings/roles', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role_bindings: roleBindings }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      setRoleBindings(d.role_bindings ?? {});
+      if (typeof d.config_version === 'number') setConfigVersion(d.config_version);
+      setNotes((prev) => ({
+        ...prev,
+        roles: { ok: true, text: `已保存角色路由（v${d.config_version}），已通过 NATS 广播 4 服务热同步` },
+      }));
+      onUpdated();
+    } catch (e) {
+      setNotes((prev) => ({ ...prev, roles: { ok: false, text: e instanceof Error ? e.message : '保存角色路由失败' } }));
+    } finally {
+      setSavingRoles(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop right" onClick={onClose}>
       <aside className="asst-drawer mc-drawer" onClick={(e) => e.stopPropagation()} aria-label="模型中心与凭据设置">
@@ -390,11 +481,92 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
         <div className="insp-invariant-box" style={{ fontSize: 11.5 }}>
           <ShieldCheck size={15} />
           <span>
-            目录存 <code>.secrets/providers.json</code>，密钥仅写 <code>.env</code>（均被 <code>.gitignore</code> 排除），接口永不回传明文 Key。
+            目录存 <code>.secrets/providers.json</code>（v{configVersion} · NATS 热同步），密钥仅写 <code>.env</code>（均被 <code>.gitignore</code> 排除），永不回传明文 Key。
           </span>
         </div>
 
         <div className="mc-scroll">
+          {/* Role Routing Section (P2) */}
+          <div className={`mc-row ${rolesOpen ? 'open' : ''}`}>
+            <div className="mc-row-head">
+              <div className="mc-row-info">
+                <div className="mc-title-line">
+                  <span className="rf-status-dot status-done" />
+                  <strong>能力角色路由</strong>
+                  <span className="insp-pill-gray tabular">v{configVersion}</span>
+                  <span className="insp-muted">5 角色 · 主备 Fallback</span>
+                </div>
+                <div className="mc-sub-line">
+                  <span>
+                    解构 {roleBindings.extract?.[0]?.model_id ?? '—'} · 主笔 {roleBindings.draft?.[0]?.model_id ?? '—'} · 生图 {roleBindings.image?.[0]?.model_id ?? '—'}
+                  </span>
+                </div>
+              </div>
+              <div className="mc-row-actions">
+                <button type="button" className={rolesOpen ? 'btn-blue mc-sm' : 'tool-btn mc-sm'} onClick={() => setRolesOpen((v) => !v)}>
+                  {rolesOpen ? '收起' : '配置路由'}
+                </button>
+              </div>
+            </div>
+            {notes.roles && (
+              <div className={`insp-invariant-box ${notes.roles.ok ? 'ok' : ''}`} style={{ padding: '6px 9px', fontSize: 11.5 }}>
+                {notes.roles.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                <span>{notes.roles.text}</span>
+              </div>
+            )}
+            {rolesOpen && (
+              <div className="mc-editor">
+                <div className="mc-role-list">
+                  {ROLE_META.map((role) => {
+                    const choices = modelChoicesFor(role.purpose);
+                    const chain = roleBindings[role.key] ?? [];
+                    return (
+                      <div key={role.key} className="mc-role-row">
+                        <div className="mc-role-meta">
+                          <strong>{role.label}</strong>
+                          <span>{role.desc}</span>
+                        </div>
+                        <div className="mc-role-selects">
+                          <label className="mc-field">
+                            <span>主模型</span>
+                            <select
+                              className="insp-input"
+                              value={encodeTarget(chain[0])}
+                              onChange={(e) => updateRoleSlot(role.key, 0, e.target.value)}
+                            >
+                              <option value="">（未指定）</option>
+                              {choices.map((c) => (
+                                <option key={c.value} value={c.value}>{c.label}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="mc-field">
+                            <span>备选 Fallback</span>
+                            <select
+                              className="insp-input"
+                              value={encodeTarget(chain[1])}
+                              onChange={(e) => updateRoleSlot(role.key, 1, e.target.value)}
+                            >
+                              <option value="">（无备选）</option>
+                              {choices.map((c) => (
+                                <option key={c.value} value={c.value}>{c.label}</option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="insp-row-between" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                  <button type="button" className="tool-btn" onClick={() => setRolesOpen(false)}>收起</button>
+                  <button type="button" className="btn-blue" disabled={savingRoles} onClick={() => void handleSaveRoles()}>
+                    {savingRoles ? '同步中…' : '保存并热同步'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
           {/* Add Provider Catalog / Custom */}
           {addingMode !== 'closed' && (
             <div className="mc-add-card">
@@ -592,6 +764,11 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
                                   <strong>{m.name}</strong>
                                   <code>{m.id}</code>
                                   <span className="insp-pill-gray">{PURPOSE_LABELS[m.purpose]}</span>
+                                  {m.input_usd_per_1m != null && m.output_usd_per_1m != null ? (
+                                    <span className="insp-pill-gray tabular">${m.input_usd_per_1m}/${m.output_usd_per_1m}/1M</span>
+                                  ) : (
+                                    <span className="insp-muted" style={{ fontSize: 10.5 }}>未定价</span>
+                                  )}
                                 </label>
                                 <button
                                   type="button"

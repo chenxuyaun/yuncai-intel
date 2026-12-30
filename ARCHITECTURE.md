@@ -31,4 +31,4 @@ Distributed Rust DDD intelligence & grounded publishing platform with a live Swi
 
 ## Architecture Decision Records
 
-- [ADR-001：模型中心与跨服务热路由架构](docs/model-center-adr.md)（Implemented P0+P1 — 能力角色路由、目录/密钥分离、`infra-model-router` 与 NATS 热重载契约）
+- [ADR-001：模型中心与跨服务热路由架构](docs/model-center-adr.md)（Implemented P0+P1+P2 — 能力角色路由 UI、Anthropic 协议、`infra-model-router` 与 NATS 热重载契约）
