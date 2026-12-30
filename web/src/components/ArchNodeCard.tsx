@@ -8,6 +8,7 @@ import {
   GitBranch,
   Globe,
   Lock,
+  LockOpen,
   MessageCircle,
   MessageSquare,
   PenLine,
@@ -16,6 +17,12 @@ import {
 } from 'lucide-react';
 import type { ArchNodeDef, RuntimeStatus } from '../data/archData';
 
+export interface FanoutSquare {
+  id: string;
+  state: 'done' | 'wait' | 'error';
+  title: string;
+}
+
 export interface ArchNodeData extends Record<string, unknown> {
   def: ArchNodeDef;
   status: RuntimeStatus;
@@ -23,6 +30,8 @@ export interface ArchNodeData extends Record<string, unknown> {
   showAdr: boolean;
   dimmed: boolean;
   focused: boolean;
+  fanout?: FanoutSquare[];
+  approvalInvalidated?: boolean;
 }
 
 const ICONS = {
@@ -52,15 +61,15 @@ const STATUS_LABEL: Record<RuntimeStatus, string> = {
 };
 
 function ArchNodeCardInner({ data, selected }: NodeProps) {
-  const { def, status, metric, showAdr, dimmed, focused } = data as ArchNodeData;
+  const { def, status, metric, showAdr, dimmed, focused, fanout, approvalInvalidated } = data as ArchNodeData;
   const Icon = ICONS[def.icon];
   const isSelected = Boolean(selected || focused);
 
   return (
     <div
-      className={`rf-arch-card accent-${def.accent} status-${status} ${isSelected ? 'is-selected' : ''} ${showAdr ? 'is-expanded' : ''} ${dimmed ? 'is-dimmed' : ''}`}
+      className={`rf-arch-card accent-${def.accent} status-${status} ${approvalInvalidated ? 'is-invalidated' : ''} ${isSelected ? 'is-selected' : ''} ${showAdr ? 'is-expanded' : ''} ${dimmed ? 'is-dimmed' : ''}`}
       role="button"
-      aria-label={`${def.name} · ${STATUS_LABEL[status]}`}
+      aria-label={`${def.name} · ${approvalInvalidated ? '审批失效' : STATUS_LABEL[status]}`}
     >
       <Handle type="target" position={Position.Left} id="left" className="rf-handle" />
       <Handle type="target" position={Position.Top} id="top" className="rf-handle" />
@@ -68,16 +77,16 @@ function ArchNodeCardInner({ data, selected }: NodeProps) {
       <Handle type="source" position={Position.Bottom} id="bottom" className="rf-handle" />
 
       <div className="rf-card-head">
-        <div className={`rf-icon-box accent-${def.accent}`}>
-          <Icon size={17} strokeWidth={1.9} />
+        <div className={`rf-icon-box accent-${approvalInvalidated ? 'red' : def.accent}`}>
+          {approvalInvalidated ? <LockOpen size={17} strokeWidth={1.9} /> : <Icon size={17} strokeWidth={1.9} />}
         </div>
         <div className="rf-card-titles">
           <div className="rf-card-name">{def.name}</div>
           <div className="rf-card-endpoint">{def.endpoint}</div>
         </div>
-        <span className={`rf-status-pill status-${status}`}>
-          <span className={`rf-status-dot status-${status}`} />
-          {STATUS_LABEL[status]}
+        <span className={`rf-status-pill status-${approvalInvalidated ? 'error' : status}`}>
+          <span className={`rf-status-dot status-${approvalInvalidated ? 'error' : status}`} />
+          {approvalInvalidated ? '审批失效' : STATUS_LABEL[status]}
         </span>
       </div>
 
@@ -87,6 +96,24 @@ function ArchNodeCardInner({ data, selected }: NodeProps) {
         <span className="rf-solves-tag">解决</span>
         <span className="rf-solves-text">{def.solves}</span>
       </div>
+
+      {fanout && fanout.length > 0 && (
+        <div className="rf-fanout-strip" title={`1→${fanout.length} 快照并发解构矩阵`}>
+          <span className="rf-fanout-label">×{fanout.length}</span>
+          <div className="rf-fanout-grid">
+            {fanout.slice(0, 16).map((sq) => (
+              <span key={sq.id} className={`rf-fanout-sq ${sq.state}`} title={sq.title} />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {approvalInvalidated && (
+        <div className="rf-broken-lock">
+          <LockOpen size={12} />
+          <span>正文已改动，旧 Ed25519 审批已失效</span>
+        </div>
+      )}
 
       {showAdr && (
         <div className="rf-adr-block">

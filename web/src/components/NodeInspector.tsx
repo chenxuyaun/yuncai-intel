@@ -7,6 +7,7 @@ import {
   ExternalLink,
   GitFork,
   Lock,
+  LockOpen,
   Shield,
   ShieldCheck,
   X,
@@ -50,8 +51,10 @@ interface Props {
   onJumpCrates: (crateName: string) => void;
   onApprove: (approved: boolean) => void;
   onFork: (note: string) => void;
+  onSaveArticle: (markdown: string) => Promise<void>;
   onOpenDiff: () => void;
   onNotice: (msg: string) => void;
+  approvalInvalidated?: { signedHash: string; currentHash: string } | null;
 }
 
 export function NodeInspector({
@@ -66,12 +69,16 @@ export function NodeInspector({
   onJumpCrates,
   onApprove,
   onFork,
+  onSaveArticle,
   onOpenDiff,
   onNotice,
+  approvalInvalidated,
 }: Props) {
   const [tab, setTab] = useState<TabId>('summary');
   const [claimFilter, setClaimFilter] = useState('');
   const [forkNote, setForkNote] = useState('');
+  const [editingArticle, setEditingArticle] = useState(false);
+  const [draftEdit, setDraftEdit] = useState('');
   const [previewSnapId, setPreviewSnapId] = useState<string | null>(null);
   const [previewData, setPreviewData] = useState<{ text: string; byte_len: number; truncated: boolean; masked: number } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -535,18 +542,51 @@ export function NodeInspector({
                     <code className="insp-mono-wrap">article_sha256: {trace.run.article.article_sha256}</code>
                     <div className="insp-row-between">
                       <strong className="insp-trunc">{trace.run.article.title}</strong>
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(trace.run.article!.markdown);
-                          onNotice('已复制成稿 Markdown');
-                        }}
-                      >
-                        复制正文
-                      </button>
+                      <div style={{ display: 'flex', gap: 10 }}>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => {
+                            if (!editingArticle) setDraftEdit(trace.run.article!.markdown);
+                            setEditingArticle((v) => !v);
+                          }}
+                        >
+                          {editingArticle ? '取消编辑' : '改稿重算哈希'}
+                        </button>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(trace.run.article!.markdown);
+                            onNotice('已复制成稿 Markdown');
+                          }}
+                        >
+                          复制正文
+                        </button>
+                      </div>
                     </div>
-                    <div className="insp-article">{trace.run.article.markdown}</div>
+                    {editingArticle ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <textarea
+                          className="insp-article"
+                          style={{ width: '100%', minHeight: 200, resize: 'vertical', fontFamily: 'inherit' }}
+                          value={draftEdit}
+                          onChange={(e) => setDraftEdit(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn-blue"
+                          disabled={busy || !draftEdit.trim()}
+                          onClick={() => {
+                            void onSaveArticle(draftEdit).then(() => setEditingArticle(false));
+                          }}
+                        >
+                          保存并重算 SHA-256（旧审批自动失效）
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="insp-article">{trace.run.article.markdown}</div>
+                    )}
                   </>
                 ) : (
                   <p className="insp-empty">当前任务尚未产出成稿。</p>
@@ -557,6 +597,17 @@ export function NodeInspector({
             {node.id === 'ed25519' && (
               <section className="insp-section">
                 <h3>Ed25519 审批硬闸门</h3>
+                {approvalInvalidated && (
+                  <div className="insp-dual-hash">
+                    <div className="insp-why-head" style={{ color: '#B91C1C' }}>
+                      <LockOpen size={14} />
+                      <strong>APPROVAL INVALIDATED · 签名哈希失配</strong>
+                    </div>
+                    <div><span>已签发</span><code>{shortHash(approvalInvalidated.signedHash, 18)}</code></div>
+                    <div><span>当前正文</span><code>{shortHash(approvalInvalidated.currentHash, 18)}</code></div>
+                    <p>文章改稿导致 SHA-256 变更，旧 Ed25519 令牌已自动作废，必须重新人工签发。</p>
+                  </div>
+                )}
                 {trace?.run.status === 'awaiting_human_approval' && trace.run.article ? (
                   <div className="insp-approval-card">
                     <div className="insp-row-between">

@@ -1,4 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { MergeView, unifiedMergeView } from '@codemirror/merge';
+import { EditorState } from '@codemirror/state';
+import { EditorView, lineNumbers } from '@codemirror/view';
+import { markdown } from '@codemirror/lang-markdown';
 import { GitCompare, Lock, X } from 'lucide-react';
 import type { RunSummary } from '../types';
 
@@ -8,49 +12,48 @@ interface Props {
   onClose: () => void;
 }
 
-interface DiffLine {
-  kind: 'same' | 'add' | 'del';
-  text: string;
-}
-
-function computeLineDiff(a: string, b: string): DiffLine[] {
-  const al = a.split('\n');
-  const bl = b.split('\n');
-  const max = Math.min(260, Math.max(al.length, bl.length));
-  const out: DiffLine[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < al.length && j < bl.length && out.length < max * 2) {
-    if (al[i] === bl[j]) {
-      out.push({ kind: 'same', text: al[i] });
-      i++;
-      j++;
-    } else if (j + 1 < bl.length && al[i] === bl[j + 1]) {
-      out.push({ kind: 'add', text: bl[j] });
-      j++;
-    } else if (i + 1 < al.length && al[i + 1] === bl[j]) {
-      out.push({ kind: 'del', text: al[i] });
-      i++;
-    } else {
-      out.push({ kind: 'del', text: al[i] });
-      out.push({ kind: 'add', text: bl[j] });
-      i++;
-      j++;
-    }
-  }
-  while (i < al.length && out.length < max * 2) out.push({ kind: 'del', text: al[i++] });
-  while (j < bl.length && out.length < max * 2) out.push({ kind: 'add', text: bl[j++] });
-  return out;
-}
+const cmLightTheme = EditorView.theme({
+  '&': {
+    fontSize: '12px',
+    fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+    backgroundColor: '#FFFFFF',
+    color: '#111827',
+    height: '100%',
+  },
+  '.cm-scroller': {
+    overflow: 'auto',
+    lineHeight: '1.6',
+  },
+  '.cm-gutters': {
+    backgroundColor: '#F8FAFC',
+    borderRight: '1px solid #E2E8F0',
+    color: '#94A3B8',
+  },
+  '.cm-changedLine': { backgroundColor: '#F0FDF4' },
+  '.cm-deletedChunk': { backgroundColor: '#FEF2F2' },
+  '.cm-changedText': { backgroundColor: '#BBF7D0' },
+  '.cm-deletedText': { backgroundColor: '#FECACA' },
+});
 
 export function ForkDiffModal({ runs, initialA, onClose }: Props) {
   const withArticles = useMemo(() => runs.filter((r) => Boolean(r.article?.markdown)), [runs]);
-  const [idA, setIdA] = useState<string>(initialA && withArticles.some((r) => r.id === initialA) ? initialA : withArticles[0]?.id ?? '');
+  const [idA, setIdA] = useState<string>(
+    initialA && withArticles.some((r) => r.id === initialA) ? initialA : withArticles[0]?.id ?? ''
+  );
   const [idB, setIdB] = useState<string>(() => {
     const first = withArticles[0];
-    const mate = withArticles.find((r) => r.id !== first?.id && r.evidence_bundle?.bundle_sha256 && r.evidence_bundle?.bundle_sha256 === first?.evidence_bundle?.bundle_sha256);
+    const mate = withArticles.find(
+      (r) =>
+        r.id !== first?.id &&
+        r.evidence_bundle?.bundle_sha256 &&
+        r.evidence_bundle?.bundle_sha256 === first?.evidence_bundle?.bundle_sha256
+    );
     return mate?.id ?? withArticles[1]?.id ?? '';
   });
+  const [mode, setMode] = useState<'split' | 'unified'>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 'unified' : 'split'
+  );
+  const mountRef = useRef<HTMLDivElement | null>(null);
 
   const runA = withArticles.find((r) => r.id === idA) ?? null;
   const runB = withArticles.find((r) => r.id === idB) ?? null;
@@ -58,33 +61,96 @@ export function ForkDiffModal({ runs, initialA, onClose }: Props) {
     Boolean(runA?.evidence_bundle?.bundle_sha256) &&
     runA?.evidence_bundle?.bundle_sha256 === runB?.evidence_bundle?.bundle_sha256;
 
-  const lines = useMemo(
-    () => (runA && runB ? computeLineDiff(runA.article?.markdown ?? '', runB.article?.markdown ?? '') : []),
-    [runA, runB]
-  );
+  useEffect(() => {
+    const el = mountRef.current;
+    if (!el || !runA || !runB) return;
+    el.innerHTML = '';
+
+    const docA = runA.article?.markdown ?? '';
+    const docB = runB.article?.markdown ?? '';
+
+    if (mode === 'split') {
+      const mv = new MergeView({
+        a: {
+          doc: docA,
+          extensions: [
+            lineNumbers(),
+            markdown(),
+            cmLightTheme,
+            EditorView.lineWrapping,
+            EditorState.readOnly.of(true),
+            EditorView.editable.of(false),
+          ],
+        },
+        b: {
+          doc: docB,
+          extensions: [
+            lineNumbers(),
+            markdown(),
+            cmLightTheme,
+            EditorView.lineWrapping,
+            EditorState.readOnly.of(true),
+            EditorView.editable.of(false),
+          ],
+        },
+        diffConfig: { scanLimit: 500, timeout: 500 },
+        collapseUnchanged: { margin: 2, minSize: 4 },
+        parent: el,
+      });
+      return () => mv.destroy();
+    } else {
+      const uv = new EditorView({
+        state: EditorState.create({
+          doc: docB,
+          extensions: [
+            lineNumbers(),
+            markdown(),
+            cmLightTheme,
+            EditorView.lineWrapping,
+            EditorState.readOnly.of(true),
+            EditorView.editable.of(false),
+            unifiedMergeView({
+              original: docA,
+              diffConfig: { scanLimit: 500, timeout: 500 },
+              collapseUnchanged: { margin: 2, minSize: 4 },
+              mergeControls: false,
+            }),
+          ],
+        }),
+        parent: el,
+      });
+      return () => uv.destroy();
+    }
+  }, [runA, runB, mode]);
 
   const timeOf = (r: RunSummary | null) =>
     r ? r.checkpoints.reduce((a, c) => a + (c.latency_ms || 0), 0) : 0;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="diff-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="diff-modal wide" onClick={(e) => e.stopPropagation()}>
         <div className="diff-head">
           <div className="diff-title">
             <GitCompare size={18} />
             <div>
-              <h2>分叉对比（Fork Diff）</h2>
+              <h2>分叉对比（Fork Diff · CodeMirror Merge）</h2>
               <span>同一份冻结证据包下的双版本草稿与引用覆盖率对照</span>
             </div>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
-            <X size={18} />
-          </button>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <div className="lens-switch" role="tablist">
+              <button type="button" className={`lens-btn ${mode === 'split' ? 'active' : ''}`} onClick={() => setMode('split')}>双栏 Split</button>
+              <button type="button" className={`lens-btn ${mode === 'unified' ? 'active' : ''}`} onClick={() => setMode('unified')}>单栏 Unified</button>
+            </div>
+            <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
+              <X size={18} />
+            </button>
+          </div>
         </div>
 
         {withArticles.length < 2 ? (
           <div className="diff-empty">
-            至少需要 2 个已生成草稿的任务才能对比。可在「不可变证据包」节点点击「分叉重写」零采集成本生成对照版。
+            至少需要 2 个已生成草稿的任务才能对比。可在「不可变证据包」节点点击「分叉」零采集成本生成对照版。
           </div>
         ) : (
           <>
@@ -94,7 +160,7 @@ export function ForkDiffModal({ runs, initialA, onClose }: Props) {
                 <select value={idA} onChange={(e) => setIdA(e.target.value)}>
                   {withArticles.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.id.slice(0, 8)} · {r.article?.title?.slice(0, 22) || r.objective.slice(0, 22)}
+                      {r.id.slice(0, 8)} · {r.article?.title?.slice(0, 26) || r.objective.slice(0, 26)}
                     </option>
                   ))}
                 </select>
@@ -104,7 +170,7 @@ export function ForkDiffModal({ runs, initialA, onClose }: Props) {
                 <select value={idB} onChange={(e) => setIdB(e.target.value)}>
                   {withArticles.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.id.slice(0, 8)} · {r.article?.title?.slice(0, 22) || r.objective.slice(0, 22)}
+                      {r.id.slice(0, 8)} · {r.article?.title?.slice(0, 26) || r.objective.slice(0, 26)}
                     </option>
                   ))}
                 </select>
@@ -149,14 +215,7 @@ export function ForkDiffModal({ runs, initialA, onClose }: Props) {
               </div>
             </div>
 
-            <div className="diff-body">
-              {lines.map((l, idx) => (
-                <div key={idx} className={`diff-line ${l.kind}`}>
-                  <span className="diff-sign">{l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ' '}</span>
-                  <span>{l.text || ' '}</span>
-                </div>
-              ))}
-            </div>
+            <div className="cm-merge-wrap" ref={mountRef} />
           </>
         )}
       </div>

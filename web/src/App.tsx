@@ -36,7 +36,7 @@ import {
   type ViewLens,
 } from './data/archData';
 import type { CrateManifest, EventFrameLite, HealthDto, RunSummary, RunTraceData } from './types';
-import { ArchNodeCard, LaneGroupNode, type ArchNodeData, type LaneNodeData } from './components/ArchNodeCard';
+import { ArchNodeCard, LaneGroupNode, type ArchNodeData, type FanoutSquare, type LaneNodeData } from './components/ArchNodeCard';
 import { NodeInspector } from './components/NodeInspector';
 import { TimelineWaterfall } from './components/TimelineWaterfall';
 import { ForkDiffModal } from './components/ForkDiffModal';
@@ -53,8 +53,8 @@ const CARD_GAP_X = 88;
 const LANE_RAIL_W = 148;
 const LANE_PAD_X = 24;
 const LANE_PAD_Y = 20;
-const LANE_H = 216;
-const LANE_GAP_Y = 40;
+const LANE_H = 236;
+const LANE_GAP_Y = 38;
 
 const QUICK_PROMPTS = [
   '提炼 3 条最硬的数据结论（标 [E#]）',
@@ -338,6 +338,41 @@ export default function App() {
     [trace]
   );
 
+  // Real 1->N fan-out matrix squares for intel-decomposer
+  const decomposerFanout = useMemo<FanoutSquare[]>(() => {
+    if (!trace || trace.snapshots.length === 0) return [];
+    const docSnapIds = new Set(trace.documents.map((d) => d.snapshot_id));
+    const dlq = trace.nats?.streams?.find((s) => s.name === 'STREAM_DLQ')?.messages ?? 0;
+    return trace.snapshots.map((s, idx) => {
+      const hasDoc = docSnapIds.has(s.id);
+      const state: FanoutSquare['state'] = hasDoc
+        ? 'done'
+        : trace.run.status === 'decomposing'
+          ? 'wait'
+          : dlq > 0 && idx === trace.snapshots.length - 1
+            ? 'error'
+            : 'wait';
+      return {
+        id: s.id,
+        state,
+        title: `${s.canonical_url} · ${hasDoc ? '已清洗入库' : '未完成拆解'}`,
+      };
+    });
+  }, [trace]);
+
+  // Real cryptographic hash mismatch check (article edited after Ed25519 approval)
+  const approvalInvalidated = useMemo(() => {
+    const art = trace?.run.article;
+    if (!art || !trace?.audits?.length) return null;
+    const lastGrant = trace.audits.find(
+      (a) => a.action === 'approval_granted_ed25519' && a.resource_id === art.id
+    );
+    if (!lastGrant) return null;
+    const signedHash = typeof lastGrant.payload?.article_sha256 === 'string' ? lastGrant.payload.article_sha256 : '';
+    if (!signedHash || signedHash === art.article_sha256) return null;
+    return { signedHash, currentHash: art.article_sha256 };
+  }, [trace]);
+
   // Compute honest runtime statuses for all 12 nodes
   const nodeStatuses = useMemo<Record<string, RuntimeStatus>>(() => {
     const out: Record<string, RuntimeStatus> = {};
@@ -475,19 +510,22 @@ export default function App() {
           showAdr,
           dimmed,
           focused: focusId === def.id,
+          fanout: def.id === 'decomposer' ? decomposerFanout : undefined,
+          approvalInvalidated: def.id === 'ed25519' ? Boolean(approvalInvalidated) : false,
         } satisfies ArchNodeData,
       };
     });
 
     return [...lanes, ...cards];
-  }, [nodeMetric, nodeStatuses, selectedNodeId, showAdr, walkIdx]);
+  }, [nodeMetric, nodeStatuses, selectedNodeId, showAdr, walkIdx, decomposerFanout, approvalInvalidated]);
 
   const flowEdges = useMemo<Edge[]>(() => {
     const list: Edge[] = ARCH_EDGES.map((e) => {
       const stFrom = nodeStatuses[e.from];
       const stTo = nodeStatuses[e.to];
       const isSkipped = stTo === 'skipped' || stFrom === 'skipped';
-      const isError = stTo === 'error';
+      const isBrokenLock = e.from === 'ed25519' && Boolean(approvalInvalidated);
+      const isError = stTo === 'error' || isBrokenLock;
       const isActive = stTo === 'active' || stTo === 'wait';
       const isDone = !isSkipped && !isError && !isActive && stFrom === 'done' && stTo === 'done';
 
@@ -509,7 +547,7 @@ export default function App() {
         targetHandle: e.targetHandle ?? 'left',
         type: 'smoothstep',
         animated: animatePulse && !isSkipped && (isActive || isDone),
-        label: e.label,
+        label: isBrokenLock ? 'BLOCKED · hash 失配' : e.label,
         labelStyle: { fill: isError ? '#DC2626' : '#475569', fontSize: 10, fontWeight: 600, fontFamily: 'JetBrains Mono, monospace' },
         labelBgStyle: { fill: '#FFFFFF', fillOpacity: 0.94 },
         labelBgPadding: [6, 3] as [number, number],
@@ -543,7 +581,7 @@ export default function App() {
       });
     }
     return list;
-  }, [animatePulse, isForkRun, nodeStatuses]);
+  }, [animatePulse, isForkRun, nodeStatuses, approvalInvalidated]);
 
   const selectedNode = useMemo(
     () => (selectedNodeId ? ARCH_NODES.find((n) => n.id === selectedNodeId) ?? null : null),
@@ -604,6 +642,28 @@ export default function App() {
       await fetchOverview();
     } catch (e) {
       setError(e instanceof Error ? e.message : '分叉失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveArticle = async (markdown: string) => {
+    if (!activeRunId || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(activeRunId)}/article`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ markdown }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setNotice('已保存并重算 article_sha256（已追加审计链）');
+      await fetchTrace(activeRunId);
+      await fetchOverview();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '保存失败');
     } finally {
       setBusy(false);
     }
@@ -912,8 +972,10 @@ export default function App() {
             }}
             onApprove={(ok) => void handleApprove(ok)}
             onFork={(note) => void handleFork(note)}
+            onSaveArticle={handleSaveArticle}
             onOpenDiff={() => setDiffOpen(true)}
             onNotice={setNotice}
+            approvalInvalidated={approvalInvalidated}
           />
         )}
       </div>
