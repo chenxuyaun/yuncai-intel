@@ -606,10 +606,11 @@ export function NodeInspector({
                     <code className="insp-mono-wrap">article_sha256: {trace.run.article.article_sha256}</code>
                     <div className="insp-row-between">
                       <strong className="insp-trunc">{trace.run.article.title}</strong>
-                      <div style={{ display: 'flex', gap: 10 }}>
+                      <div style={{ display: 'flex', gap: 10, flexShrink: 0, whiteSpace: 'nowrap' }}>
                         <button
                           type="button"
                           className="link-btn"
+                          style={{ whiteSpace: 'nowrap' }}
                           onClick={() => {
                             if (!editingArticle) setDraftEdit(trace.run.article!.markdown);
                             setEditingArticle((v) => !v);
@@ -620,6 +621,7 @@ export function NodeInspector({
                         <button
                           type="button"
                           className="link-btn"
+                          style={{ whiteSpace: 'nowrap' }}
                           onClick={() => {
                             void navigator.clipboard.writeText(trace.run.article!.markdown);
                             onNotice('已复制成稿 Markdown');
@@ -754,6 +756,24 @@ export function NodeInspector({
                       <button type="button" className="btn-blue" disabled={busy} onClick={() => onApprove(true)}>批准推草稿箱</button>
                     </div>
                   </div>
+                ) : trace?.run.article ? (
+                  <div className="insp-approval-card">
+                    <div className="insp-mini-grid two">
+                      <div><span>当前状态</span><strong>{trace.run.status}</strong></div>
+                      <div><span>审计记录</span><strong>{trace.audits.length} 条</strong></div>
+                    </div>
+                    <code className="insp-mono-wrap">article_sha256: {trace.run.article.article_sha256}</code>
+                    <p className="insp-muted" style={{ margin: 0, fontSize: 11.5 }}>
+                      {trace.run.status === 'draft_pushed'
+                        ? '该篇已推送过草稿；若刚替换了封面图或正文，可重新签发 Ed25519 令牌并再次推入草稿箱（仍仅调用 draft/add）。'
+                        : '确认正文无误后，可重新签发 Ed25519 令牌推入微信草稿箱。'}
+                    </p>
+                    <div className="insp-btn-row">
+                      <button type="button" className="btn-blue" disabled={busy} onClick={() => onApprove(true)}>
+                        {trace.run.status === 'draft_pushed' ? '重新签发并推草稿箱' : '批准推草稿箱'}
+                      </button>
+                    </div>
+                  </div>
                 ) : (
                   <div className="insp-mini-grid two">
                     <div><span>当前状态</span><strong>{trace?.run.status ?? '—'}</strong></div>
@@ -763,19 +783,31 @@ export function NodeInspector({
               </section>
             )}
 
-            {node.id === 'wechat-draft' && (
-              <section className="insp-section">
-                <h3>微信草稿箱状态</h3>
-                <div className="insp-mini-grid two">
-                  <div><span>推送状态</span><strong>{trace?.run.status === 'draft_pushed' ? '已写入草稿箱' : '未推送'}</strong></div>
-                  <div><span>允许接口</span><strong className="green-ink">仅 draft/add</strong></div>
-                </div>
-                <div className="insp-invariant-box">
-                  <ShieldCheck size={15} />
-                  <span>适配器代码层面物理不含 <code>/cgi-bin/freepublish</code> 或群发接口。</span>
-                </div>
-              </section>
-            )}
+            {node.id === 'wechat-draft' && (() => {
+              const lastPush = [...(trace?.audits ?? [])]
+                .reverse()
+                .find((a) => a.action === 'wechat_draft_add_only');
+              const coverSource = (lastPush?.payload as { cover_source?: string } | undefined)?.cover_source;
+              return (
+                <section className="insp-section">
+                  <h3>微信草稿箱状态</h3>
+                  <div className="insp-mini-grid two">
+                    <div><span>推送状态</span><strong>{trace?.run.status === 'draft_pushed' ? '已写入草稿箱' : '未推送'}</strong></div>
+                    <div><span>允许接口</span><strong className="green-ink">仅 draft/add</strong></div>
+                  </div>
+                  {coverSource && (
+                    <div className="insp-mini-grid two" style={{ marginTop: 6 }}>
+                      <div><span>最近封面来源</span><strong>{coverSource === 'custom_seaweedfs' ? '自定义 SeaweedFS 封面' : '默认几何图'}</strong></div>
+                      <div><span>审计条目</span><strong>{trace?.audits.length ?? 0} 条</strong></div>
+                    </div>
+                  )}
+                  <div className="insp-invariant-box">
+                    <ShieldCheck size={15} />
+                    <span>适配器代码层面物理不含 <code>/cgi-bin/freepublish</code> 或群发接口。</span>
+                  </div>
+                </section>
+              );
+            })()}
 
             <section className="insp-section">
               <h3>实时 SSE 事件 ({nodeEvents.length})</h3>
