@@ -87,6 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/runs/{run_id}/trace", get(routes_runs::get_run_trace))
         .route("/api/v1/runs/{run_id}/fork", post(routes_runs::fork_run))
         .route("/api/v1/runs/{run_id}/article", put(routes_runs::update_article))
+        .route("/api/v1/runs/{run_id}/revise", post(routes_runs::revise_article))
         .route("/api/v1/runs/{run_id}/approval", post(routes_runs::decide_approval))
         .route("/api/v1/runs/{run_id}/stream", get(routes_runs::stream_run_events))
         .route("/api/v1/assistant/chat", post(routes_assistant::assistant_chat))

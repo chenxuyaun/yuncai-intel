@@ -108,3 +108,8 @@ pub struct CoverDto {
     pub prompt: Option<String>,
     pub size: Option<String>,
 }
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ReviseDto {
+    pub extra_note: Option<String>,
+}

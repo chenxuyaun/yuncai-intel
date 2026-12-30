@@ -53,6 +53,14 @@ interface Props {
   onApprove: (approved: boolean) => void;
   onFork: (note: string) => void;
   onSaveArticle: (markdown: string) => Promise<void>;
+  onRevise?: (extraNote?: string) => Promise<{
+    previous_sha256: string;
+    new_sha256: string;
+    previous_markdown: string;
+    revised_markdown: string;
+    draft_model?: string;
+    verify?: { verdict?: string; issue_count?: number; summary?: string } | null;
+  } | null>;
   onOpenDiff: () => void;
   onNotice: (msg: string) => void;
   approvalInvalidated?: { signedHash: string; currentHash: string } | null;
@@ -71,6 +79,7 @@ export function NodeInspector({
   onApprove,
   onFork,
   onSaveArticle,
+  onRevise,
   onOpenDiff,
   onNotice,
   approvalInvalidated,
@@ -99,6 +108,17 @@ export function NodeInspector({
   const [coverBusy, setCoverBusy] = useState(false);
   const [coverUrl, setCoverUrl] = useState<string | null>(null);
   const [coverMsg, setCoverMsg] = useState<string | null>(null);
+  const [reviseNote, setReviseNote] = useState('');
+  const [reviseBusy, setReviseBusy] = useState(false);
+  const [reviseResult, setReviseResult] = useState<{
+    previous_sha256: string;
+    new_sha256: string;
+    previous_markdown: string;
+    revised_markdown: string;
+    draft_model?: string;
+    verify?: { verdict?: string; issue_count?: number; summary?: string } | null;
+  } | null>(null);
+  const [showReviseDiff, setShowReviseDiff] = useState(false);
 
   const runDerive = async (platform: 'xiaohongshu' | 'x_thread') => {
     if (!trace?.run.id) return;
@@ -755,6 +775,68 @@ export function NodeInspector({
                             <strong>[{it.type}]</strong> {it.reason}{it.excerpt ? `（「${it.excerpt}」）` : ''}
                           </div>
                         ))}
+                      </div>
+                    )}
+                    {onRevise && trace?.run.article && (vp.verdict !== 'pass' || (vp.issue_count ?? 0) > 0) && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%', marginTop: 4 }}>
+                        <input
+                          className="insp-input"
+                          style={{ height: 30, fontSize: 11.5 }}
+                          placeholder="可选补充修改要求（如：把标题改得更克制）"
+                          value={reviseNote}
+                          onChange={(e) => setReviseNote(e.target.value)}
+                        />
+                        <div className="insp-row-between" style={{ gap: 6 }}>
+                          <span className="insp-muted" style={{ fontSize: 10.5 }}>
+                            修订后重算 SHA-256 并自动再跑一次 verify 复核
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-blue mc-sm"
+                            disabled={busy || reviseBusy}
+                            style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                            onClick={async () => {
+                              setReviseBusy(true);
+                              try {
+                                const res = await onRevise(reviseNote.trim() || undefined);
+                                if (res) {
+                                  setReviseResult(res);
+                                  setReviseNote('');
+                                }
+                              } finally {
+                                setReviseBusy(false);
+                              }
+                            }}
+                          >
+                            {reviseBusy ? '修订复核中…' : '按审校意见修订并复核'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+                {reviseResult && (
+                  <div className="insp-invariant-box ok" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 5 }}>
+                    <div className="insp-row-between" style={{ width: '100%' }}>
+                      <strong style={{ fontSize: 11.5 }}>已完成修订与二次复核</strong>
+                      <button type="button" className="link-btn" onClick={() => setShowReviseDiff((v) => !v)}>
+                        {showReviseDiff ? '收起前后对比' : '查看修订前后'}
+                      </button>
+                    </div>
+                    <code style={{ fontSize: 10.5 }}>
+                      {shortHash(reviseResult.previous_sha256, 12)} → {shortHash(reviseResult.new_sha256, 12)}
+                      {reviseResult.draft_model ? ` · ${reviseResult.draft_model}` : ''}
+                    </code>
+                    {showReviseDiff && (
+                      <div className="insp-mini-grid two" style={{ width: '100%', gap: 6 }}>
+                        <div style={{ maxHeight: 160, overflowY: 'auto', whiteSpace: 'pre-wrap', fontSize: 10.5 }}>
+                          <span>修订前（{reviseResult.previous_markdown.length} 字）</span>
+                          {reviseResult.previous_markdown}
+                        </div>
+                        <div style={{ maxHeight: 160, overflowY: 'auto', whiteSpace: 'pre-wrap', fontSize: 10.5 }}>
+                          <span>修订后（{reviseResult.revised_markdown.length} 字）</span>
+                          {reviseResult.revised_markdown}
+                        </div>
                       </div>
                     )}
                   </div>

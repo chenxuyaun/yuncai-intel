@@ -626,4 +626,70 @@ mod tests {
         assert_eq!(a.valid_refs, vec!["E1"]);
         assert_eq!(a.invalid_refs, vec!["E2"]);
     }
+
+    #[test]
+    fn parses_verify_report_with_and_without_markdown_fences() {
+        let fenced = "```json\n{\"verdict\":\"revise\",\"issues\":[{\"type\":\"ai_tone\",\"excerpt\":\"值得注意的是\",\"reason\":\"改为直接陈述\"}],\"summary\":\"1处AI腔\"}\n```";
+        let r = parse_verify_report(fenced).expect("parse fenced json");
+        assert_eq!(r.verdict, "revise");
+        assert_eq!(r.issues.len(), 1);
+        assert_eq!(r.issues[0].issue_type, "ai_tone");
+
+        let plain = r#"{"verdict":"pass","issues":[],"summary":"事实有据，行文克制"}"#;
+        let r2 = parse_verify_report(plain).expect("parse plain json");
+        assert_eq!(r2.verdict, "pass");
+        assert!(r2.issues.is_empty());
+
+        assert!(parse_verify_report("not valid json").is_err());
+    }
+}
+
+pub const REVIEWER_PREFIX: &str = r#"你是严谨的事实核验与去 AI 味审校编辑。只输出合法 JSON 对象，不要附加解释文字：
+{
+  "verdict": "pass" | "revise",
+  "issues": [
+    { "type": "unsupported_claim|ai_tone|contradiction|style", "excerpt": "原文短句", "reason": "具体问题与建议" }
+  ],
+  "summary": "一句话审校结论（不超过60字）"
+}
+检查项：
+1. unsupported_claim：超出冻结证据包范围的事实断言、数据或未标注 [E#] 的关键论断。
+2. contradiction：与证据包原文数值、口径或结论相反的表述。
+3. ai_tone：模板过渡词（如「此外」「值得注意的是」「综上所述」「由此可见」）、空泛拔高。
+若无明显问题则 verdict 为 "pass"，issues 为 []。"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyIssue {
+    #[serde(rename = "type", default)]
+    pub issue_type: String,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyReport {
+    #[serde(default = "default_verify_verdict")]
+    pub verdict: String,
+    #[serde(default)]
+    pub issues: Vec<VerifyIssue>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+fn default_verify_verdict() -> String {
+    "pass".into()
+}
+
+pub fn parse_verify_report(raw: &str) -> Result<VerifyReport, serde_json::Error> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(str::trim)
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    serde_json::from_str::<VerifyReport>(stripped)
 }

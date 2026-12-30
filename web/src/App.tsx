@@ -675,6 +675,34 @@ export default function App() {
     }
   };
 
+  const handleReviseArticle = async (extraNote?: string) => {
+    if (!activeRunId || busy) return null;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(activeRunId)}/revise`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ extra_note: extraNote || undefined }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      const vLabel =
+        data.verify && typeof data.verify.verdict === 'string'
+          ? ` · 复核${data.verify.verdict === 'pass' ? '通过' : `仍建议修订（${data.verify.issue_count ?? 0} 项）`}`
+          : '';
+      setNotice(`已修订并重算哈希 ${String(data.new_sha256).slice(0, 8)}…${vLabel}`);
+      await fetchTrace(activeRunId);
+      await fetchOverview();
+      return data;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '修订失败');
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleApprove = async (approved: boolean) => {
     if (!activeRunId || busy) return;
     setBusy(true);
@@ -982,6 +1010,7 @@ export default function App() {
             onApprove={(ok) => void handleApprove(ok)}
             onFork={(note) => void handleFork(note)}
             onSaveArticle={handleSaveArticle}
+            onRevise={handleReviseArticle}
             onOpenDiff={() => setDiffOpen(true)}
             onNotice={setNotice}
             approvalInvalidated={approvalInvalidated}

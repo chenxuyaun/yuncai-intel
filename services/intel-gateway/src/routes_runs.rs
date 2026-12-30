@@ -1,6 +1,6 @@
 use crate::state::{
     ApprovalDto, CoverDto, CreateRunDto, DeriveDto, ForkDto, GatewayState, HealthDto,
-    UpdateArticleDto,
+    ReviseDto, UpdateArticleDto,
 };
 use crate::{manifest, redaction};
 use axum::{
@@ -17,7 +17,7 @@ use contracts_proto::intel::v1::{
     ForkFromBundleRequest, GetWorkflowRequest, HumanApprovalRequest, StartWorkflowRequest,
     StreamRunEventsRequest,
 };
-use domain_core::{audit_article_citations, ArticleDraft};
+use domain_core::{audit_article_citations, parse_verify_report, ArticleDraft, REVIEWER_PREFIX};
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
 use shared_kernel::{default_tenant_id, sha256_hex};
 use std::convert::Infallible;
@@ -569,6 +569,242 @@ pub async fn update_article(
         )
         .await;
     (StatusCode::OK, Json(run)).into_response()
+}
+
+const REVISER_PREFIX: &str = r#"你是严谨的专栏修订编辑。请严格基于【冻结证据包】与【审校问题清单】，逐条修订【上一版稿件】：
+1. 必须修复清单中的每条 unsupported_claim / contradiction / ai_tone / style 问题，不得引入证据包之外的事实、年限或数据。
+2. 保留原有的合法 [E#] 引用编号、整体结构与克制文风；删去无依据定级与 AI 模板过渡词。
+3. 只输出修订后的完整 Markdown 正文（以 # 标题开头），不要附带修改说明或代码块围栏。"#;
+
+/// One-click Write -> Verify -> Revise loop:
+/// revises the current article against the latest `verify_review_completed` findings via `ModelRole::Draft`,
+/// updates `article_sha256` (requiring fresh Ed25519 approval), and re-runs `ModelRole::Verify`.
+pub async fn revise_article(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    body: Option<Json<ReviseDto>>,
+) -> impl IntoResponse {
+    if !st.router.has_ready_provider(ModelRole::Draft).await {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置可用主笔模型（draft 角色）" }))).into_response();
+    }
+    let mut run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let Some(prev_article) = run.article.clone() else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "任务尚未生成文章，无法修订" }))).into_response();
+    };
+    let Some(bundle) = run.evidence_bundle.clone() else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "缺少冻结证据包，无法做保真修订" }))).into_response();
+    };
+
+    let extra_note = body
+        .and_then(|Json(b)| b.extra_note)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Fetch newest `verify_review_completed` audit strictly by `seq_id` descending.
+    let trace_val = st.pg.fetch_run_trace(default_tenant_id(), run_id).await.ok().flatten();
+    let latest_verify = trace_val
+        .as_ref()
+        .and_then(|t| t.get("audits"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter(|a| a.get("action").and_then(|x| x.as_str()) == Some("verify_review_completed"))
+                .max_by_key(|a| a.get("seq_id").and_then(|x| x.as_i64()).unwrap_or(0))
+        });
+
+    let issues_text = latest_verify
+        .and_then(|a| a.pointer("/payload/issues"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    format!(
+                        "{}. [{}] 原文：「{}」→ 建议：{}",
+                        i + 1,
+                        it.get("type").and_then(|x| x.as_str()).unwrap_or("style"),
+                        it.get("excerpt").and_then(|x| x.as_str()).unwrap_or(""),
+                        it.get("reason").and_then(|x| x.as_str()).unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    if issues_text.is_empty() && extra_note.is_none() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "当前没有待修订的审校问题（也未填写补充修改要求）" }))).into_response();
+    }
+
+    let evidence_text = bundle
+        .items
+        .iter()
+        .map(|e| format!("[{}] {}（{}）：“{}”", e.ref_code, e.source_title, e.authority_tier.label(), e.verbatim_quote))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut prompt_parts = vec![
+        format!("【冻结证据包（仅可引用以下编号）】\n{evidence_text}"),
+        format!("【上一版稿件】\n{}", prev_article.markdown),
+    ];
+    if !issues_text.is_empty() {
+        prompt_parts.push(format!("【审校问题清单（逐条修复）】\n{issues_text}"));
+    }
+    if let Some(note) = &extra_note {
+        prompt_parts.push(format!("【编辑补充要求】\n{note}"));
+    }
+
+    let draft_resp = match st
+        .router
+        .complete(LlmRequest {
+            role: ModelRole::Draft,
+            static_system_prefix: REVISER_PREFIX.into(),
+            user_prompt: prompt_parts.join("\n\n"),
+            temperature: 0.35,
+            json_mode: false,
+            prefer_pro: true,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("修订模型调用失败：{e}") }))).into_response(),
+    };
+
+    let revised_md = draft_resp.content.trim().to_string();
+    if revised_md.chars().count() < 120 {
+        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": "修订结果过短，已保留原稿不做覆盖" }))).into_response();
+    }
+
+    let title = revised_md
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim_start_matches('#').trim().to_string())
+        .unwrap_or_else(|| prev_article.title.clone());
+    let audit = audit_article_citations(&revised_md, &bundle);
+    let new_hash = sha256_hex(revised_md.as_bytes());
+
+    run.usage.input_tokens += draft_resp.input_tokens;
+    run.usage.cached_input_tokens += draft_resp.cached_input_tokens;
+    run.usage.output_tokens += draft_resp.output_tokens;
+    run.usage.cost_usd += draft_resp.cost_usd;
+
+    run.article = Some(ArticleDraft {
+        id: prev_article.id,
+        run_id: run.id,
+        topic_id: run.topic_id,
+        title,
+        markdown: revised_md.clone(),
+        article_sha256: new_hash.clone(),
+        valid_citations: audit.valid_refs.clone(),
+        invalid_citations: audit.invalid_refs.clone(),
+        citation_coverage: audit.coverage,
+        created_at: Utc::now(),
+    });
+    run.status = "awaiting_human_approval".into();
+    run.updated_at = Utc::now();
+
+    if let Err(e) = st.pg.upsert_run(&run).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            "draft-revise-agent",
+            "article_revised_from_verify",
+            prev_article.id,
+            serde_json::json!({
+                "prev_article_sha256": prev_article.article_sha256,
+                "new_article_sha256": new_hash,
+                "provider_id": draft_resp.provider_id,
+                "model": draft_resp.model,
+                "latency_ms": draft_resp.latency_ms,
+                "used_fallback": draft_resp.used_fallback,
+                "prev_excerpt": prev_article.markdown.chars().take(240).collect::<String>(),
+            }),
+        )
+        .await;
+
+    // Immediately re-verify the revised draft via ModelRole::Verify (non-destructive if upstream fails).
+    let mut verify_summary_json = serde_json::Value::Null;
+    let mut total_cost = draft_resp.cost_usd;
+    if st.router.has_ready_provider(ModelRole::Verify).await {
+        let review_prompt = format!("【冻结证据包】\n{evidence_text}\n\n【待审稿件】\n{revised_md}");
+        if let Ok(v_resp) = st
+            .router
+            .complete(LlmRequest {
+                role: ModelRole::Verify,
+                static_system_prefix: REVIEWER_PREFIX.into(),
+                user_prompt: review_prompt,
+                temperature: 0.1,
+                json_mode: true,
+                prefer_pro: true,
+            })
+            .await
+        {
+            run.usage.input_tokens += v_resp.input_tokens;
+            run.usage.cached_input_tokens += v_resp.cached_input_tokens;
+            run.usage.output_tokens += v_resp.output_tokens;
+            run.usage.cost_usd += v_resp.cost_usd;
+            total_cost += v_resp.cost_usd;
+            let _ = st.pg.upsert_run(&run).await;
+
+            if let Ok(rep) = parse_verify_report(&v_resp.content) {
+                let note = if rep.summary.trim().is_empty() {
+                    format!("发现 {} 项提示", rep.issues.len())
+                } else {
+                    rep.summary.trim().to_string()
+                };
+                let payload = serde_json::json!({
+                    "verdict": rep.verdict,
+                    "issue_count": rep.issues.len(),
+                    "summary": note,
+                    "issues": rep.issues.iter().take(6).map(|i| serde_json::json!({
+                        "type": i.issue_type,
+                        "excerpt": i.excerpt,
+                        "reason": i.reason,
+                    })).collect::<Vec<_>>(),
+                    "provider_id": v_resp.provider_id,
+                    "model": v_resp.model,
+                    "latency_ms": v_resp.latency_ms,
+                    "used_fallback": v_resp.used_fallback,
+                });
+                let _ = st
+                    .pg
+                    .append_audit_chain(
+                        run.tenant_id,
+                        "verify-agent",
+                        "verify_review_completed",
+                        prev_article.id,
+                        payload.clone(),
+                    )
+                    .await;
+                verify_summary_json = payload;
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "previous_sha256": prev_article.article_sha256,
+            "new_sha256": new_hash,
+            "previous_markdown": prev_article.markdown,
+            "revised_markdown": revised_md,
+            "valid_citations": audit.valid_refs.len(),
+            "invalid_citations": audit.invalid_refs.len(),
+            "citation_coverage": audit.coverage,
+            "draft_model": format!("{}/{}", draft_resp.provider_id, draft_resp.model),
+            "cost_usd": total_cost,
+            "verify": verify_summary_json,
+        })),
+    )
+        .into_response()
 }
 
 #[utoipa::path(post, path = "/api/v1/runs/{run_id}/approval", request_body = ApprovalDto, responses((status = 200)))]

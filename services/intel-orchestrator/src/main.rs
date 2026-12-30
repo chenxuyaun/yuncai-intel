@@ -7,8 +7,9 @@ use contracts_proto::intel::v1::{
     StreamRunEventsRequest, WorkflowSnapshotResponse,
 };
 use domain_core::{
-    audit_article_citations, AgentCheckpoint, ArticleDraft, FrozenEvidenceBundle, NumberedEvidence,
-    SourceAuthorityTier, Topic, WorkflowRun,
+    audit_article_citations, parse_verify_report, AgentCheckpoint, ArticleDraft,
+    FrozenEvidenceBundle, NumberedEvidence, SourceAuthorityTier, Topic, WorkflowRun,
+    REVIEWER_PREFIX,
 };
 use infra_model_router::ModelRouter;
 use infra_nats::NatsBus;
@@ -32,56 +33,6 @@ const WRITER_PREFIX: &str = r#"你是云说情报首席专栏主笔。只能基�
 1. 开篇有画面感与问题钩子，正文拆为 3–4 个 ## 小节（必要时含 Markdown 对比表），结尾克制有力。
 2. 凡引用事实、数据或观点必须在句尾标注对应 [E#] 编号。
 3. 严禁编造不在冻结证据包中的编号或统计数据；去除「此外」「值得注意的是」「综上所述」「由此可见」等 AI 模板过渡词。"#;
-
-const REVIEWER_PREFIX: &str = r#"你是严谨的事实核验与去 AI 味审校编辑。只输出合法 JSON 对象，不要附加解释文字：
-{
-  "verdict": "pass" | "revise",
-  "issues": [
-    { "type": "unsupported_claim|ai_tone|contradiction|style", "excerpt": "原文短句", "reason": "具体问题与建议" }
-  ],
-  "summary": "一句话审校结论（不超过60字）"
-}
-检查项：
-1. unsupported_claim：超出冻结证据包范围的事实断言、数据或未标注 [E#] 的关键论断。
-2. contradiction：与证据包原文数值、口径或结论相反的表述。
-3. ai_tone：模板过渡词（如「此外」「值得注意的是」「综上所述」「由此可见」）、空泛拔高。
-若无明显问题则 verdict 为 "pass"，issues 为 []。"#;
-
-#[derive(Debug, serde::Deserialize)]
-struct VerifyIssue {
-    #[serde(default)]
-    r#type: String,
-    #[serde(default)]
-    excerpt: String,
-    #[serde(default)]
-    reason: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct VerifyReport {
-    #[serde(default = "default_verdict")]
-    verdict: String,
-    #[serde(default)]
-    issues: Vec<VerifyIssue>,
-    #[serde(default)]
-    summary: String,
-}
-
-fn default_verdict() -> String {
-    "pass".into()
-}
-
-fn parse_verify_report(raw: &str) -> Result<VerifyReport, serde_json::Error> {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .map(str::trim)
-        .and_then(|s| s.strip_suffix("```"))
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    serde_json::from_str::<VerifyReport>(stripped)
-}
 
 struct OrchestratorSvc {
     pg: Arc<PostgresStore>,
@@ -750,7 +701,7 @@ async fn draft_and_audit(
                         let top_issue = rep
                             .issues
                             .first()
-                            .map(|i| format!(" · 首项[{}] {}", i.r#type, i.reason.chars().take(36).collect::<String>()))
+                            .map(|i| format!(" · 首项[{}] {}", i.issue_type, i.reason.chars().take(36).collect::<String>()))
                             .unwrap_or_default();
                         let note = if rep.summary.trim().is_empty() {
                             format!("发现 {} 项提示", rep.issues.len())
@@ -769,7 +720,7 @@ async fn draft_and_audit(
                                     "issue_count": rep.issues.len(),
                                     "summary": note,
                                     "issues": rep.issues.iter().take(6).map(|i| serde_json::json!({
-                                        "type": i.r#type,
+                                        "type": i.issue_type,
                                         "excerpt": i.excerpt,
                                         "reason": i.reason,
                                     })).collect::<Vec<_>>(),
@@ -884,25 +835,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serve(addr)
         .await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_verify_report_with_and_without_markdown_fences() {
-        let fenced = "```json\n{\"verdict\":\"revise\",\"issues\":[{\"type\":\"ai_tone\",\"excerpt\":\"值得注意的是\",\"reason\":\"改为直接陈述\"}],\"summary\":\"1处AI腔\"}\n```";
-        let r = parse_verify_report(fenced).expect("parse fenced json");
-        assert_eq!(r.verdict, "revise");
-        assert_eq!(r.issues.len(), 1);
-        assert_eq!(r.issues[0].r#type, "ai_tone");
-
-        let plain = r#"{"verdict":"pass","issues":[],"summary":"事实有据，行文克制"}"#;
-        let r2 = parse_verify_report(plain).expect("parse plain json");
-        assert_eq!(r2.verdict, "pass");
-        assert!(r2.issues.is_empty());
-
-        assert!(parse_verify_report("not valid json").is_err());
-    }
 }
