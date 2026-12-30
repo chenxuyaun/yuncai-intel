@@ -34,7 +34,7 @@ export function StudioImagePanel({ trace, busy, onRetry, onNotice, onClose }: Pr
   const failedOrInterrupted = status === 'failed' || status === 'interrupted';
 
   return (
-    <aside className="inspector">
+    <aside className="insp-drawer" aria-label="生图工作流产物">
       <div className="insp-head">
         <div className="insp-head-main">
           <div className="insp-title-row">
@@ -58,7 +58,7 @@ export function StudioImagePanel({ trace, busy, onRetry, onNotice, onClose }: Pr
         <section className="insp-section">
           <h3>主题与预算</h3>
           <p className="insp-p-sm">{trace.run.objective}</p>
-          <div className="insp-mini-grid tabular">
+          <div className="insp-mini-grid two tabular">
             <div><span>张数</span><strong>{images.length}</strong></div>
             <div><span>尺寸</span><strong>{art?.size ?? '—'}</strong></div>
             <div><span>耗时</span><strong>{trace.checkpoints.reduce((a, c) => a + c.latency_ms, 0)}ms</strong></div>
@@ -94,11 +94,13 @@ export function StudioImagePanel({ trace, busy, onRetry, onNotice, onClose }: Pr
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               {images.map((img) => (
                 <div key={img.image_id} className="insp-stat-card" style={{ gap: 7 }}>
-                  <img
-                    src={img.preview_url}
-                    alt={img.prompt.slice(0, 40)}
-                    style={{ width: '100%', borderRadius: 8, border: '1px solid #E2E8F0', background: '#F8FAFC', display: 'block' }}
-                  />
+                  <a href={img.preview_url} target="_blank" rel="noreferrer" title="点击新标签页查看大图">
+                    <img
+                      src={img.preview_url}
+                      alt={img.prompt.slice(0, 40)}
+                      style={{ width: '100%', borderRadius: 8, border: '1px solid #E2E8F0', background: '#F8FAFC', display: 'block', cursor: 'zoom-in' }}
+                    />
+                  </a>
                   <div className="insp-row-between" style={{ fontSize: 11 }}>
                     <strong>#{img.index} · {img.content_type}</strong>
                     <span className="tabular insp-muted">
