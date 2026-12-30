@@ -1,0 +1,28 @@
+[package]
+name = "intel-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+contracts-proto.workspace = true
+domain-core.workspace = true
+infra-clickhouse.workspace = true
+infra-deepseek.workspace = true
+infra-postgres.workspace = true
+obs-telemetry.workspace = true
+ports.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shared-kernel.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+uuid.workspace = true

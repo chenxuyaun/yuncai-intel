@@ -1,0 +1,12 @@
+[package]
+name = "infra-seaweedfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ports.workspace = true
+reqwest.workspace = true
+uuid.workspace = true
+zstd.workspace = true

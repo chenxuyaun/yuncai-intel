@@ -1,0 +1,78 @@
+# Real Data Plane for yuncai-intel
+# Core (default): PostgreSQL 18 (pgvector) + NATS JetStream + SeaweedFS (S3, replaces EOL MinIO CE)
+# Optional profile `olap`: ClickHouse 25/26 LTS + Meilisearch
+# Start core:  docker compose up -d
+# Start full:  docker compose --profile olap up -d
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    container_name: yuncai-intel-pg18
+    environment:
+      POSTGRES_DB: yuncai_intel
+      POSTGRES_USER: intel
+      POSTGRES_PASSWORD: ${INTEL_PG_PASSWORD:-intel_dev_change_me}
+    ports:
+      - "127.0.0.1:5439:5432"
+    volumes:
+      - pg18_data:/var/lib/postgresql
+      - ./migrations/postgres/0001_init.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U intel -d yuncai_intel"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  nats:
+    image: nats:2.11-alpine
+    container_name: yuncai-intel-nats
+    command: ["-js", "-sd", "/data", "-m", "8222", "-p", "4222"]
+    ports:
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
+    volumes:
+      - nats_data:/data
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    container_name: yuncai-intel-seaweedfs
+    command: ["mini", "-dir=/data", "-s3.port=8333"]
+    ports:
+      - "127.0.0.1:8333:8333"
+      - "127.0.0.1:9333:9333"
+    volumes:
+      - seaweed_data:/data
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    container_name: yuncai-intel-clickhouse
+    profiles: ["olap"]
+    environment:
+      CLICKHOUSE_DB: yuncai_olap
+      CLICKHOUSE_USER: intel
+      CLICKHOUSE_PASSWORD: ${INTEL_CH_PASSWORD:-intel_ch_dev}
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - ch_data:/var/lib/clickhouse
+      - ./migrations/clickhouse/0001_olap.sql:/docker-entrypoint-initdb.d/0001_olap.sql:ro
+
+  meilisearch:
+    image: getmeili/meilisearch:latest
+    container_name: yuncai-intel-meili
+    profiles: ["olap"]
+    environment:
+      MEILI_ENV: development
+      MEILI_MASTER_KEY: ${INTEL_MEILI_KEY:-intel_meili_dev_key_12345}
+    ports:
+      - "127.0.0.1:7700:7700"
+    volumes:
+      - meili_data:/meili_data
+
+volumes:
+  pg18_data:
+  nats_data:
+  seaweed_data:
+  ch_data:
+  meili_data:

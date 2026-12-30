@@ -1,0 +1,109 @@
+use async_trait::async_trait;
+use ports::{PortError, SnapshotStorePort};
+use std::io::Cursor;
+use uuid::Uuid;
+
+/// Real SeaweedFS S3 Bronze snapshot store (replaces EOL MinIO CE).
+/// Compresses immutable snapshots with Zstd and fails loudly on any non-2xx response.
+#[derive(Clone)]
+pub struct SeaweedFsStore {
+    s3_endpoint: String,
+    bucket: String,
+    http: reqwest::Client,
+}
+
+impl SeaweedFsStore {
+    pub fn new(s3_endpoint: impl Into<String>, bucket: impl Into<String>) -> Self {
+        Self {
+            s3_endpoint: s3_endpoint.into().trim_end_matches('/').to_string(),
+            bucket: bucket.into(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .expect("seaweedfs http client"),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, PortError> {
+        let ep = std::env::var("SEAWEEDFS_S3_URL")
+            .map_err(|_| PortError::MissingConfig("必须配置 SEAWEEDFS_S3_URL（例如 http://127.0.0.1:8333）".into()))?;
+        let bucket = std::env::var("SEAWEEDFS_BUCKET").unwrap_or_else(|_| "intel-bronze".into());
+        Ok(Self::new(ep, bucket))
+    }
+
+    pub async fn ensure_bucket(&self) -> Result<(), PortError> {
+        let url = format!("{}/{}", self.s3_endpoint, self.bucket);
+        let head = self
+            .http
+            .head(&url)
+            .send()
+            .await
+            .map_err(|e| PortError::Storage(format!("SeaweedFS HEAD 桶失败：{e}")))?;
+        if head.status().is_success() {
+            return Ok(());
+        }
+        let put = self
+            .http
+            .put(&url)
+            .send()
+            .await
+            .map_err(|e| PortError::Storage(format!("SeaweedFS 创建桶失败：{e}")))?;
+        if !put.status().is_success() && put.status().as_u16() != 409 {
+            return Err(PortError::Storage(format!(
+                "SeaweedFS 创建桶返回 HTTP {}",
+                put.status()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SnapshotStorePort for SeaweedFsStore {
+    async fn put_zstd(&self, tenant_id: Uuid, sha256: &str, raw_bytes: &[u8]) -> Result<String, PortError> {
+        let compressed = zstd::encode_all(Cursor::new(raw_bytes), 3)
+            .map_err(|e| PortError::Storage(format!("Zstd 压缩失败：{e}")))?;
+        let key = format!("{tenant_id}/{sha256}.zst");
+        let url = format!("{}/{}/{key}", self.s3_endpoint, self.bucket);
+        let resp = self
+            .http
+            .put(&url)
+            .header("Content-Type", "application/zstd")
+            .body(compressed)
+            .send()
+            .await
+            .map_err(|e| PortError::Storage(format!("SeaweedFS PUT 快照失败：{e}")))?;
+        if !resp.status().is_success() {
+            return Err(PortError::Storage(format!(
+                "SeaweedFS PUT 快照返回 HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(format!("s3://{}/{key}", self.bucket))
+    }
+
+    async fn get_zstd(&self, uri: &str) -> Result<Vec<u8>, PortError> {
+        let key = uri
+            .strip_prefix(&format!("s3://{}/", self.bucket))
+            .ok_or_else(|| PortError::Storage(format!("无效快照 URI：{uri}")))?;
+        let url = format!("{}/{}/{key}", self.s3_endpoint, self.bucket);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| PortError::Storage(format!("SeaweedFS GET 快照失败：{e}")))?;
+        if !resp.status().is_success() {
+            return Err(PortError::Storage(format!(
+                "SeaweedFS GET 快照返回 HTTP {}",
+                resp.status()
+            )));
+        }
+        let compressed = resp
+            .bytes()
+            .await
+            .map_err(|e| PortError::Storage(format!("读取 SeaweedFS 响应失败：{e}")))?;
+        zstd::decode_all(Cursor::new(&compressed[..]))
+            .map_err(|e| PortError::Storage(format!("Zstd 解压失败：{e}")))
+    }
+}

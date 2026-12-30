@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package intel.v1;
+
+service OrchestratorService {
+  rpc StartWorkflow(StartWorkflowRequest) returns (StartWorkflowResponse);
+  rpc GetWorkflow(GetWorkflowRequest) returns (WorkflowSnapshotResponse);
+  rpc ForkFromBundle(ForkFromBundleRequest) returns (StartWorkflowResponse);
+  rpc SubmitHumanApproval(HumanApprovalRequest) returns (HumanApprovalResponse);
+  rpc StreamRunEvents(StreamRunEventsRequest) returns (stream AgUiEventFrame);
+}
+
+message BudgetPolicy {
+  uint32 max_turns = 1;
+  uint32 max_tool_calls = 2;
+  uint64 max_total_tokens = 3;
+  double max_cost_usd = 4;
+}
+
+message StartWorkflowRequest {
+  string tenant_id = 1;
+  string topic_title = 2;
+  string query = 3;
+  string objective = 4;
+  uint32 max_sources = 5;
+  BudgetPolicy budget = 6;
+  string idempotency_key = 7;
+  string traceparent = 8;
+}
+
+message StartWorkflowResponse {
+  string run_id = 1;
+  string topic_id = 2;
+  string status = 3;
+}
+
+message GetWorkflowRequest {
+  string tenant_id = 1;
+  string run_id = 2;
+}
+
+message WorkflowSnapshotResponse {
+  string run_json = 1;
+}
+
+message ForkFromBundleRequest {
+  string tenant_id = 1;
+  string source_run_id = 2;
+  string editorial_feedback = 3;
+}
+
+message HumanApprovalRequest {
+  string tenant_id = 1;
+  string run_id = 2;
+  string approver_user_id = 3;
+  bool approved = 4;
+  string comment = 5;
+}
+
+message HumanApprovalResponse {
+  string run_status = 1;
+  string draft_id = 2;
+  string publish_mode = 3;
+  string audit_entry_hash = 4;
+  string run_json = 5;
+}
+
+message StreamRunEventsRequest {
+  string tenant_id = 1;
+  string run_id = 2;
+  uint64 last_event_seq = 3;
+}
+
+message AgUiEventFrame {
+  uint64 seq = 1;
+  string run_id = 2;
+  string event_type = 3;
+  string node_id = 4;
+  string message = 5;
+  string payload_json = 6;
+  int64 emitted_at_ms = 7;
+}

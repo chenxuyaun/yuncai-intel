@@ -1,0 +1,608 @@
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use shared_kernel::{sha256_hex, BudgetPolicy, BudgetUsage};
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]
+#[repr(u8)]
+pub enum SourceAuthorityTier {
+    Tier1Official = 1,
+    Tier2Mainstream = 2,
+    Tier3Vertical = 3,
+    Tier4Community = 4,
+}
+
+impl SourceAuthorityTier {
+    pub fn classify_url(raw_url: &str) -> Self {
+        let host = url::Url::parse(raw_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+            .unwrap_or_default();
+        if host.ends_with(".gov.cn")
+            || host.ends_with(".edu.cn")
+            || host.ends_with("arxiv.org")
+            || host.ends_with("w3.org")
+            || host.ends_with("ietf.org")
+            || host.ends_with("github.com")
+            || host.starts_with("docs.")
+            || host.starts_with("api-docs.")
+        {
+            return Self::Tier1Official;
+        }
+        if host.ends_with("xinhuanet.com")
+            || host.ends_with("people.com.cn")
+            || host.ends_with("cctv.com")
+            || host.ends_with("caict.ac.cn")
+            || host.ends_with("36kr.com")
+            || host.ends_with("infoq.cn")
+            || host.ends_with("reuters.com")
+            || host.ends_with("bloomberg.com")
+        {
+            return Self::Tier2Mainstream;
+        }
+        if host.contains("bbs.")
+            || host.contains("forum")
+            || host.contains("tieba")
+            || host.contains("reddit.com")
+            || host.contains("v2ex.com")
+        {
+            return Self::Tier4Community;
+        }
+        Self::Tier3Vertical
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Tier1Official,
+            2 => Self::Tier2Mainstream,
+            4 => Self::Tier4Community,
+            _ => Self::Tier3Vertical,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Tier1Official => "T1 官方/论文",
+            Self::Tier2Mainstream => "T2 主流权威",
+            Self::Tier3Vertical => "T3 垂直机构",
+            Self::Tier4Community => "T4 社区舆情",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Topic {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub title: String,
+    pub query: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SearchHit {
+    pub url: String,
+    pub title: String,
+    pub snippet: String,
+    pub content: Option<String>,
+    pub site_name: Option<String>,
+    pub published_at: Option<String>,
+    pub score: Option<f64>,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RawSnapshot {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub canonical_url: String,
+    pub content_sha256: String,
+    pub s3_bronze_uri: String,
+    pub source_provider: String,
+    pub authority_tier: SourceAuthorityTier,
+    pub published_at: Option<DateTime<Utc>>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CleanedDocument {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub topic_id: Uuid,
+    pub snapshot_id: Uuid,
+    pub title: String,
+    pub canonical_url: String,
+    pub site_name: String,
+    pub authority_tier: SourceAuthorityTier,
+    pub simhash64: u64,
+    pub noise_ratio: f32,
+    pub is_duplicate: bool,
+    pub clean_text: String,
+    pub language: String,
+    pub published_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DocumentChunk {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub document_id: Uuid,
+    pub chunk_index: i32,
+    pub byte_start: i32,
+    pub byte_end: i32,
+    pub text: String,
+    pub text_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CitationAnchor {
+    pub snapshot_id: Uuid,
+    pub document_id: Uuid,
+    pub chunk_id: Uuid,
+    pub char_start: i32,
+    pub char_end: i32,
+    pub verbatim_quote: String,
+    pub quote_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StructuredEntity {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub topic_id: Uuid,
+    pub canonical_name: String,
+    pub entity_type: String,
+    pub region_code: Option<String>,
+    pub mention_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StructuredMetric {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub topic_id: Uuid,
+    pub entity_name: String,
+    pub metric_key: String,
+    pub raw_value_text: String,
+    pub normalized_value: f64,
+    pub unit_canonical: String,
+    pub reporting_period: String,
+    pub authority_tier: SourceAuthorityTier,
+    pub citation: CitationAnchor,
+    pub extractor_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StructuredClaim {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub topic_id: Uuid,
+    pub subject_entity: String,
+    pub statement: String,
+    pub stance: String,
+    pub confidence: f32,
+    pub verification_state: String,
+    pub citation: CitationAnchor,
+    pub extractor_version: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EntityRelation {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub topic_id: Uuid,
+    pub source_entity: String,
+    pub target_entity: String,
+    pub relation_type: String,
+    pub confidence: f32,
+    pub verbatim_quote: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ContradictionRecord {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub topic_id: Uuid,
+    pub entity_name: String,
+    pub metric_key: String,
+    pub reporting_period: String,
+    pub value_a: String,
+    pub value_b: String,
+    pub reason: String,
+    pub detected_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NumberedEvidence {
+    pub ref_code: String,
+    pub claim_id: Uuid,
+    pub source_title: String,
+    pub canonical_url: String,
+    pub authority_tier: SourceAuthorityTier,
+    pub verbatim_quote: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct FrozenEvidenceBundle {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub frozen_at: DateTime<Utc>,
+    pub bundle_sha256: String,
+    pub items: Vec<NumberedEvidence>,
+}
+
+impl FrozenEvidenceBundle {
+    pub fn freeze(run_id: Uuid, items: Vec<NumberedEvidence>) -> Self {
+        let payload = serde_json::to_vec(&items).unwrap_or_default();
+        Self {
+            id: Uuid::now_v7(),
+            run_id,
+            frozen_at: Utc::now(),
+            bundle_sha256: sha256_hex(&payload),
+            items,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ArticleDraft {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub topic_id: Uuid,
+    pub title: String,
+    pub markdown: String,
+    pub article_sha256: String,
+    pub valid_citations: Vec<String>,
+    pub invalid_citations: Vec<String>,
+    pub citation_coverage: f32,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AgentCheckpoint {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub run_id: Uuid,
+    pub branch_id: Uuid,
+    pub parent_checkpoint_id: Option<Uuid>,
+    pub node_name: String,
+    pub idempotency_key: String,
+    pub status: String,
+    pub summary: String,
+    pub input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+    pub latency_ms: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkflowRun {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub topic_id: Uuid,
+    pub objective: String,
+    pub status: String,
+    pub budget: BudgetPolicy,
+    pub usage: BudgetUsage,
+    pub evidence_bundle: Option<FrozenEvidenceBundle>,
+    pub article: Option<ArticleDraft>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxEvent {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub subject: String,
+    pub payload_json: serde_json::Value,
+    pub attempts: i32,
+}
+
+// ---------- Pure deterministic domain logic ----------
+
+pub fn canonicalize_url(raw: &str) -> String {
+    let Ok(mut u) = url::Url::parse(raw.trim()) else {
+        return raw.trim().trim_end_matches('/').to_string();
+    };
+    u.set_fragment(None);
+    let drop_keys = ["spm", "fbclid", "gclid", "ref", "source", "from"];
+    let kept: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| {
+            let kl = k.to_lowercase();
+            !kl.starts_with("utm_") && !drop_keys.contains(&kl.as_str())
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        u.set_query(None);
+    } else {
+        let mut pairs = u.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    let out = u.to_string();
+    if u.path() != "/" {
+        out.trim_end_matches('/').to_string()
+    } else {
+        out
+    }
+}
+
+pub fn compute_simhash64(text: &str) -> u64 {
+    let mut weights = [0i32; 64];
+    let chars: Vec<char> = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        .collect();
+    if chars.is_empty() {
+        return 0;
+    }
+    let window = if chars.len() >= 2 { 2 } else { 1 };
+    for i in 0..=chars.len().saturating_sub(window) {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for c in &chars[i..i + window] {
+            for b in c.to_string().as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        for bit in 0..64 {
+            if (h >> bit) & 1 == 1 {
+                weights[bit] += 1;
+            } else {
+                weights[bit] -= 1;
+            }
+        }
+    }
+    let mut out = 0u64;
+    for (bit, w) in weights.iter().enumerate() {
+        if *w > 0 {
+            out |= 1u64 << bit;
+        }
+    }
+    out
+}
+
+pub fn is_near_duplicate(clean_text: &str, simhash: u64, existing: &[u64]) -> bool {
+    if clean_text.chars().count() < 120 {
+        return false;
+    }
+    existing.iter().any(|&old| (old ^ simhash).count_ones() <= 6)
+}
+
+pub fn verify_verbatim_quote(chunk_text: &str, verbatim_quote: &str) -> Option<(i32, i32)> {
+    let q = verbatim_quote.trim();
+    if q.chars().count() < 4 {
+        return None;
+    }
+    if let Some(byte_idx) = chunk_text.find(q) {
+        let char_start = chunk_text[..byte_idx].chars().count() as i32;
+        return Some((char_start, char_start + q.chars().count() as i32));
+    }
+    let norm_chunk = chunk_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm_quote = q.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm_quote.chars().count() >= 6
+        && let Some(byte_idx) = norm_chunk.find(&norm_quote)
+    {
+        let char_start = norm_chunk[..byte_idx].chars().count() as i32;
+        return Some((char_start, char_start + norm_quote.chars().count() as i32));
+    }
+    None
+}
+
+pub fn detect_metric_contradictions(
+    tenant_id: Uuid,
+    topic_id: Uuid,
+    metrics: &[StructuredMetric],
+) -> Vec<ContradictionRecord> {
+    let mut out = Vec::new();
+    for i in 0..metrics.len() {
+        for j in (i + 1)..metrics.len() {
+            let a = &metrics[i];
+            let b = &metrics[j];
+            if a.entity_name.trim().to_lowercase() != b.entity_name.trim().to_lowercase()
+                || a.metric_key != b.metric_key
+                || a.reporting_period != b.reporting_period
+                || a.unit_canonical != b.unit_canonical
+            {
+                continue;
+            }
+            let base = a.normalized_value.abs().max(b.normalized_value.abs());
+            if base < f64::EPSILON {
+                continue;
+            }
+            let ratio = (a.normalized_value - b.normalized_value).abs() / base;
+            if ratio > 0.15 {
+                out.push(ContradictionRecord {
+                    id: Uuid::now_v7(),
+                    tenant_id,
+                    topic_id,
+                    entity_name: a.entity_name.clone(),
+                    metric_key: a.metric_key.clone(),
+                    reporting_period: a.reporting_period.clone(),
+                    value_a: a.raw_value_text.clone(),
+                    value_b: b.raw_value_text.clone(),
+                    reason: format!(
+                        "同实体同周期指标偏差 {:.1}%（{} vs {}）",
+                        ratio * 100.0,
+                        a.raw_value_text,
+                        b.raw_value_text
+                    ),
+                    detected_at: Utc::now(),
+                });
+            }
+        }
+    }
+    out
+}
+
+pub struct CitationAudit {
+    pub valid_refs: Vec<String>,
+    pub invalid_refs: Vec<String>,
+    pub coverage: f32,
+}
+
+pub fn audit_article_citations(markdown: &str, bundle: &FrozenEvidenceBundle) -> CitationAudit {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\[(E\d+)\]").expect("valid cite regex"));
+    let allowed: HashSet<&str> = bundle.items.iter().map(|i| i.ref_code.as_str()).collect();
+    let mut valid = HashSet::new();
+    let mut invalid = HashSet::new();
+    for cap in re.captures_iter(markdown) {
+        let code = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+        if allowed.contains(code) {
+            valid.insert(code.to_string());
+        } else {
+            invalid.insert(code.to_string());
+        }
+    }
+    let mut valid_refs: Vec<String> = valid.into_iter().collect();
+    valid_refs.sort();
+    let mut invalid_refs: Vec<String> = invalid.into_iter().collect();
+    invalid_refs.sort();
+    let total = valid_refs.len() + invalid_refs.len();
+    let coverage = if total == 0 {
+        if allowed.is_empty() { 1.0 } else { 0.0 }
+    } else {
+        valid_refs.len() as f32 / total as f32
+    };
+    CitationAudit {
+        valid_refs,
+        invalid_refs,
+        coverage,
+    }
+}
+
+pub struct CleanedHtml {
+    pub title: Option<String>,
+    pub clean_text: String,
+    pub noise_ratio: f32,
+}
+
+pub fn clean_raw_text(raw: &str) -> CleanedHtml {
+    static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
+    static STYLE_RE: OnceLock<Regex> = OnceLock::new();
+    static NAV_RE: OnceLock<Regex> = OnceLock::new();
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static JUNK_RE: OnceLock<Regex> = OnceLock::new();
+    static WS_RE: OnceLock<Regex> = OnceLock::new();
+
+    let script_re = SCRIPT_RE.get_or_init(|| Regex::new(r"(?is)<script[^>]*>.*?</script>").expect("script re"));
+    let style_re = STYLE_RE.get_or_init(|| Regex::new(r"(?is)<style[^>]*>.*?</style>").expect("style re"));
+    let nav_re = NAV_RE.get_or_init(|| Regex::new(r"(?is)<(nav|footer|aside|noscript)[^>]*>.*?</(nav|footer|aside|noscript)>").expect("nav re"));
+    let title_re = TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("title re"));
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").expect("tag re"));
+    let junk_re = JUNK_RE.get_or_init(|| Regex::new(r"(所有外发电子邮件已被管理员全局禁用[。！.!]?|任何类型的电子邮件通知都不会发出[。！.!]?|打开\s*APP\s*APP\s*内打开|打开\s*APP[^\s。]{0,12}|u\d{6,}\s*于\s*\d+\s*小时前\s*发布(\s*第\s*\d+\s*天)?)").expect("junk re"));
+    let ws_re = WS_RE.get_or_init(|| Regex::new(r"\s+").expect("ws re"));
+
+    let raw_len = raw.chars().count().max(1);
+    let title = title_re
+        .captures(raw)
+        .and_then(|c| c.get(1))
+        .map(|m| ws_re.replace_all(m.as_str(), " ").trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let s = script_re.replace_all(raw, " ");
+    let s = style_re.replace_all(&s, " ");
+    let s = nav_re.replace_all(&s, " ");
+    let s = tag_re.replace_all(&s, " ");
+    let s = junk_re.replace_all(&s, " ");
+    let s = s
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"");
+    let clean_text = ws_re.replace_all(&s, " ").trim().to_string();
+    let noise_ratio = (1.0 - (clean_text.chars().count() as f32 / raw_len as f32)).clamp(0.0, 0.99);
+    CleanedHtml {
+        title,
+        clean_text,
+        noise_ratio,
+    }
+}
+
+pub fn chunk_text_utf8(tenant_id: Uuid, document_id: Uuid, text: &str, max_chars: usize) -> Vec<DocumentChunk> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let step = max_chars.max(200);
+    let overlap = (step / 6).min(120);
+    let mut chunks = Vec::new();
+    let mut start_idx = 0usize;
+    let mut chunk_index = 0i32;
+    while start_idx < chars.len() {
+        let end_idx = (start_idx + step).min(chars.len());
+        let byte_start = chars[start_idx].0;
+        let byte_end = if end_idx < chars.len() { chars[end_idx].0 } else { text.len() };
+        let slice = text[byte_start..byte_end].trim();
+        if !slice.is_empty() {
+            chunks.push(DocumentChunk {
+                id: Uuid::now_v7(),
+                tenant_id,
+                document_id,
+                chunk_index,
+                byte_start: byte_start as i32,
+                byte_end: byte_end as i32,
+                text: slice.to_string(),
+                text_sha256: sha256_hex(slice.as_bytes()),
+            });
+            chunk_index += 1;
+        }
+        if end_idx >= chars.len() {
+            break;
+        }
+        start_idx = end_idx.saturating_sub(overlap);
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_snippets_are_not_falsely_deduplicated_by_simhash() {
+        let s1 = "DeepSeek 推理成本优化分析";
+        let s2 = "DeepSeek 推理成本优化实践";
+        let h1 = compute_simhash64(s1);
+        let h2 = compute_simhash64(s2);
+        assert!(!is_near_duplicate(s2, h2, &[h1]));
+    }
+
+    #[test]
+    fn verbatim_verification_and_citation_audit_work() {
+        let text = "实测显示 HBM 需求降至原来的 1/4，SSD 需求降至 1/8。";
+        assert!(verify_verbatim_quote(text, "HBM 需求降至原来的 1/4").is_some());
+        assert!(verify_verbatim_quote(text, "HBM 需求降至原来的 1/10").is_none());
+        let b = FrozenEvidenceBundle::freeze(
+            Uuid::now_v7(),
+            vec![NumberedEvidence {
+                ref_code: "E1".into(),
+                claim_id: Uuid::now_v7(),
+                source_title: "t".into(),
+                canonical_url: "https://example.org".into(),
+                authority_tier: SourceAuthorityTier::Tier1Official,
+                verbatim_quote: "HBM".into(),
+            }],
+        );
+        let a = audit_article_citations("[E1] [E2]", &b);
+        assert_eq!(a.valid_refs, vec!["E1"]);
+        assert_eq!(a.invalid_refs, vec!["E2"]);
+    }
+}

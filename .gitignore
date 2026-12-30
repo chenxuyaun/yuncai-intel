@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Frontend dependencies & build outputs
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# Local secrets & keys (NEVER commit)
+.secrets/
+*.key
+*.pem
+.env
+.env.*
+!.env.example
+
+# Logs & OS noise
+*.log
+.DS_Store
+Thumbs.db

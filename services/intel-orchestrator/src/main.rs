@@ -1,0 +1,656 @@
+use chrono::Utc;
+use contracts_proto::intel::v1::{
+    ingestion_service_client::IngestionServiceClient,
+    orchestrator_service_server::{OrchestratorService, OrchestratorServiceServer},
+    AgUiEventFrame, ForkFromBundleRequest, GetWorkflowRequest, HumanApprovalRequest,
+    HumanApprovalResponse, SearchAndIngestRequest, StartWorkflowRequest, StartWorkflowResponse,
+    StreamRunEventsRequest, WorkflowSnapshotResponse,
+};
+use domain_core::{
+    audit_article_citations, AgentCheckpoint, ArticleDraft, FrozenEvidenceBundle, NumberedEvidence,
+    SourceAuthorityTier, Topic, WorkflowRun,
+};
+use infra_deepseek::DeepSeekClient;
+use infra_nats::NatsBus;
+use infra_postgres::PostgresStore;
+use infra_wechat::WeChatDraftPublisher;
+use ports::{KnowledgeStorePort, LlmPort, LlmRequest, PublisherPort};
+use shared_kernel::{sha256_hex, ApprovalAuthority, BudgetPolicy, BudgetUsage};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
+use tonic::{transport::Server, Request, Response, Status};
+use uuid::Uuid;
+
+const WRITER_PREFIX: &str = r#"你是云说情报首席专栏主笔。只能基于【冻结证据包】撰写完整高质量 Markdown 长文：
+1. 开篇有画面感与问题钩子，正文拆为 3–4 个 ## 小节（必要时含 Markdown 对比表），结尾克制有力。
+2. 凡引用事实、数据或观点必须在句尾标注对应 [E#] 编号。
+3. 严禁编造不在冻结证据包中的编号或统计数据；去除「此外」「值得注意的是」「综上所述」「由此可见」等 AI 模板过渡词。"#;
+
+struct OrchestratorSvc {
+    pg: Arc<PostgresStore>,
+    nats: Arc<NatsBus>,
+    deepseek: Arc<DeepSeekClient>,
+    authority: Arc<ApprovalAuthority>,
+    wechat: Option<Arc<WeChatDraftPublisher>>,
+    ingestor_url: String,
+    tx: broadcast::Sender<AgUiEventFrame>,
+    seq: AtomicU64,
+}
+
+impl OrchestratorSvc {
+    async fn emit(&self, run_id: Uuid, event_type: &str, node_id: &str, message: &str, payload: serde_json::Value) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let frame = AgUiEventFrame {
+            seq,
+            run_id: run_id.to_string(),
+            event_type: event_type.into(),
+            node_id: node_id.into(),
+            message: message.into(),
+            payload_json: payload.to_string(),
+            emitted_at_ms: Utc::now().timestamp_millis(),
+        };
+        if let Err(e) = self
+            .nats
+            .publish_dedup(
+                &format!("agui.run.{run_id}"),
+                Uuid::now_v7(),
+                &serde_json::json!({
+                    "seq": frame.seq,
+                    "run_id": frame.run_id,
+                    "event_type": frame.event_type,
+                    "node_id": frame.node_id,
+                    "message": frame.message,
+                    "payload": payload,
+                    "emitted_at_ms": frame.emitted_at_ms,
+                }),
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "failed publishing AG-UI frame to NATS");
+        }
+        let _ = self.tx.send(frame);
+    }
+}
+
+#[tonic::async_trait]
+impl OrchestratorService for OrchestratorSvc {
+    type StreamRunEventsStream = Pin<Box<dyn Stream<Item = Result<AgUiEventFrame, Status>> + Send>>;
+
+    async fn start_workflow(
+        &self,
+        request: Request<StartWorkflowRequest>,
+    ) -> Result<Response<StartWorkflowResponse>, Status> {
+        let req = request.into_inner();
+        let tenant_id = Uuid::parse_str(&req.tenant_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let topic_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        let now = Utc::now();
+        let budget = req
+            .budget
+            .map(|b| BudgetPolicy {
+                max_turns: b.max_turns.max(1),
+                max_tool_calls: b.max_tool_calls.max(1),
+                max_total_tokens: b.max_total_tokens.max(1000),
+                max_cost_usd: b.max_cost_usd.max(0.01),
+            })
+            .unwrap_or_default();
+
+        self.pg
+            .upsert_topic(&Topic {
+                id: topic_id,
+                tenant_id,
+                title: req.topic_title.clone(),
+                query: req.query.clone(),
+                created_at: now,
+            })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let mut run = WorkflowRun {
+            id: run_id,
+            tenant_id,
+            topic_id,
+            objective: req.objective.clone(),
+            status: "planned".into(),
+            budget,
+            usage: BudgetUsage::default(),
+            evidence_bundle: None,
+            article: None,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.pg.upsert_run(&run).await.map_err(|e| Status::internal(e.to_string()))?;
+
+        let handle = Arc::new(OrchestratorHandle {
+            pg: self.pg.clone(),
+            nats: self.nats.clone(),
+            deepseek: self.deepseek.clone(),
+            ingestor_url: self.ingestor_url.clone(),
+            tx: self.tx.clone(),
+            seq: Arc::new(AtomicU64::new(self.seq.fetch_add(10000, Ordering::Relaxed))),
+        });
+        let query = req.query.clone();
+        let max_sources = req.max_sources.clamp(1, 12);
+        let traceparent = req.traceparent.clone();
+        tokio::spawn(async move {
+            let branch_id = Uuid::now_v7();
+            if let Err(err) = execute_pipeline(&handle, &mut run, branch_id, &query, max_sources, &traceparent).await {
+                run.status = "failed".into();
+                run.error = Some(err.clone());
+                run.updated_at = Utc::now();
+                let _ = handle.pg.upsert_run(&run).await;
+                let _ = handle.emit_frame(run.id, "RUN_ERROR", "pipeline", &err, serde_json::json!({})).await;
+            }
+        });
+
+        Ok(Response::new(StartWorkflowResponse {
+            run_id: run_id.to_string(),
+            topic_id: topic_id.to_string(),
+            status: "planned".into(),
+        }))
+    }
+
+    async fn get_workflow(&self, request: Request<GetWorkflowRequest>) -> Result<Response<WorkflowSnapshotResponse>, Status> {
+        let run_id = Uuid::parse_str(&request.into_inner().run_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let run = self
+            .pg
+            .get_run(run_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found("未找到工作流任务"))?;
+        let checkpoints = self.pg.list_checkpoints_for_run(run_id).await.unwrap_or_default();
+        let mut val = serde_json::to_value(&run).map_err(|e| Status::internal(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("checkpoints".into(), serde_json::to_value(checkpoints).unwrap_or_default());
+        }
+        Ok(Response::new(WorkflowSnapshotResponse {
+            run_json: serde_json::to_string(&val).unwrap_or_default(),
+        }))
+    }
+
+    async fn fork_from_bundle(&self, request: Request<ForkFromBundleRequest>) -> Result<Response<StartWorkflowResponse>, Status> {
+        let req = request.into_inner();
+        let source_id = Uuid::parse_str(&req.source_run_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let source = self
+            .pg
+            .get_run(source_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found("源任务不存在"))?;
+        let bundle = source
+            .evidence_bundle
+            .ok_or_else(|| Status::failed_precondition("源任务尚无冻结证据包，无法分叉"))?;
+        let parent_cp = self.pg.list_checkpoints_for_run(source_id).await.ok().and_then(|v| v.last().map(|c| c.id));
+
+        let run_id = Uuid::now_v7();
+        let branch_id = Uuid::now_v7();
+        let now = Utc::now();
+        let feedback = if req.editorial_feedback.trim().is_empty() {
+            "换一个更锋利、偏实操落地的角度重写".to_string()
+        } else {
+            req.editorial_feedback.trim().to_string()
+        };
+        let mut forked = WorkflowRun {
+            id: run_id,
+            tenant_id: source.tenant_id,
+            topic_id: source.topic_id,
+            objective: format!("{}（分叉：{}）", source.objective, feedback),
+            status: "drafting".into(),
+            budget: source.budget,
+            usage: BudgetUsage::default(),
+            evidence_bundle: Some(bundle.clone()),
+            article: None,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.pg.upsert_run(&forked).await.map_err(|e| Status::internal(e.to_string()))?;
+
+        let handle = Arc::new(OrchestratorHandle {
+            pg: self.pg.clone(),
+            nats: self.nats.clone(),
+            deepseek: self.deepseek.clone(),
+            ingestor_url: self.ingestor_url.clone(),
+            tx: self.tx.clone(),
+            seq: Arc::new(AtomicU64::new(self.seq.fetch_add(10000, Ordering::Relaxed))),
+        });
+
+        let forked_topic_id = forked.topic_id.to_string();
+        tokio::spawn(async move {
+            let _ = handle.emit_frame(run_id, "RUN_STARTED", "fork", "已零成本复用冻结证据包，开始流式分叉重写…", serde_json::json!({ "source_run_id": source_id })).await;
+            let _ = record_checkpoint(
+                &handle, &forked, branch_id, parent_cp, "fork_from_bundle",
+                format!("复用冻结证据包 {}（{} 条）", &bundle.bundle_sha256[..12], bundle.items.len()),
+                0, 0, 0, 0.0, 0,
+            ).await;
+            if let Err(err) = draft_and_audit(&handle, &mut forked, branch_id, Some(parent_cp).flatten(), &bundle, Some(&feedback)).await {
+                forked.status = "failed".into();
+                forked.error = Some(err.clone());
+                let _ = handle.pg.upsert_run(&forked).await;
+                let _ = handle.emit_frame(run_id, "RUN_ERROR", "draft", &err, serde_json::json!({})).await;
+            }
+        });
+
+        Ok(Response::new(StartWorkflowResponse {
+            run_id: run_id.to_string(),
+            topic_id: forked_topic_id,
+            status: "drafting".into(),
+        }))
+    }
+
+    async fn submit_human_approval(&self, request: Request<HumanApprovalRequest>) -> Result<Response<HumanApprovalResponse>, Status> {
+        let req = request.into_inner();
+        let run_id = Uuid::parse_str(&req.run_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut run = self
+            .pg
+            .get_run(run_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found("任务不存在"))?;
+        let article = run.article.clone().ok_or_else(|| Status::failed_precondition("无待审批文章"))?;
+
+        if !req.approved {
+            run.status = "rejected".into();
+            run.updated_at = Utc::now();
+            self.pg.upsert_run(&run).await.map_err(|e| Status::internal(e.to_string()))?;
+            let audit = self
+                .pg
+                .append_audit_chain(
+                    run.tenant_id,
+                    &req.approver_user_id,
+                    "approval_rejected",
+                    article.id,
+                    serde_json::json!({ "comment": req.comment }),
+                )
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            return Ok(Response::new(HumanApprovalResponse {
+                run_status: run.status.clone(),
+                draft_id: String::new(),
+                publish_mode: "rejected".into(),
+                audit_entry_hash: audit.entry_hash,
+                run_json: serde_json::to_string(&run).unwrap_or_default(),
+            }));
+        }
+
+        let Some(wechat) = &self.wechat else {
+            return Err(Status::failed_precondition(
+                "未配置 WECHAT_APP_ID / WECHAT_APP_SECRET，拒绝伪造草稿箱推送成功；请配置凭证后重试审批",
+            ));
+        };
+
+        let token = self.authority.sign_approval(run.id, article.id, &article.article_sha256, &req.approver_user_id, 15);
+        self.pg
+            .append_audit_chain(
+                run.tenant_id,
+                &req.approver_user_id,
+                "approval_granted_ed25519",
+                article.id,
+                serde_json::json!({ "approval_id": token.approval_id, "article_sha256": article.article_sha256 }),
+            )
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let receipt = wechat
+            .push_wechat_draft_only(&article.title, "云说", &article.markdown, &article.article_sha256, &token)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let audit = self
+            .pg
+            .append_audit_chain(
+                run.tenant_id,
+                "intel-orchestrator",
+                "wechat_draft_add_only",
+                article.id,
+                serde_json::json!({ "media_id": receipt.media_id, "uploaded_images": receipt.uploaded_images }),
+            )
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        run.status = "draft_pushed".into();
+        run.updated_at = Utc::now();
+        self.pg.upsert_run(&run).await.map_err(|e| Status::internal(e.to_string()))?;
+        self.emit(run.id, "RUN_FINISHED", "publish_draft", "已写入公众号草稿箱", serde_json::json!({ "media_id": receipt.media_id })).await;
+
+        Ok(Response::new(HumanApprovalResponse {
+            run_status: run.status.clone(),
+            draft_id: receipt.media_id,
+            publish_mode: receipt.mode,
+            audit_entry_hash: audit.entry_hash,
+            run_json: serde_json::to_string(&run).unwrap_or_default(),
+        }))
+    }
+
+    async fn stream_run_events(&self, request: Request<StreamRunEventsRequest>) -> Result<Response<Self::StreamRunEventsStream>, Status> {
+        let req = request.into_inner();
+        let target_run = req.run_id;
+        let last_seq = req.last_event_seq;
+        let rx = self.tx.subscribe();
+        let stream = BroadcastStream::new(rx).filter_map(move |res| match res {
+            Ok(frame) if frame.run_id == target_run && frame.seq > last_seq => Some(Ok(frame)),
+            _ => None,
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+}
+
+struct OrchestratorHandle {
+    pg: Arc<PostgresStore>,
+    nats: Arc<NatsBus>,
+    deepseek: Arc<DeepSeekClient>,
+    ingestor_url: String,
+    tx: broadcast::Sender<AgUiEventFrame>,
+    seq: Arc<AtomicU64>,
+}
+
+impl OrchestratorHandle {
+    async fn emit_frame(&self, run_id: Uuid, ev: &str, node: &str, msg: &str, payload: serde_json::Value) -> Result<(), String> {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let frame = AgUiEventFrame {
+            seq,
+            run_id: run_id.to_string(),
+            event_type: ev.into(),
+            node_id: node.into(),
+            message: msg.into(),
+            payload_json: payload.to_string(),
+            emitted_at_ms: Utc::now().timestamp_millis(),
+        };
+        let _ = self
+            .nats
+            .publish_dedup(
+                &format!("agui.run.{run_id}"),
+                Uuid::now_v7(),
+                &serde_json::json!({
+                    "seq": frame.seq,
+                    "run_id": frame.run_id,
+                    "event_type": frame.event_type,
+                    "node_id": frame.node_id,
+                    "message": frame.message,
+                    "payload": payload,
+                    "emitted_at_ms": frame.emitted_at_ms,
+                }),
+            )
+            .await;
+        let _ = self.tx.send(frame);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_checkpoint(
+    h: &OrchestratorHandle,
+    run: &WorkflowRun,
+    branch_id: Uuid,
+    parent: Option<Uuid>,
+    node_name: &str,
+    summary: String,
+    input_tokens: i64,
+    cached_tokens: i64,
+    output_tokens: i64,
+    cost_usd: f64,
+    latency_ms: i64,
+) -> Option<Uuid> {
+    let cp = AgentCheckpoint {
+        id: Uuid::now_v7(),
+        tenant_id: run.tenant_id,
+        run_id: run.id,
+        branch_id,
+        parent_checkpoint_id: parent,
+        node_name: node_name.into(),
+        idempotency_key: sha256_hex(format!("{}|{}|{}|{}", run.id, branch_id, node_name, Utc::now().timestamp_nanos_opt().unwrap_or(0)).as_bytes()),
+        status: "completed".into(),
+        summary,
+        input_tokens,
+        cached_input_tokens: cached_tokens,
+        output_tokens,
+        cost_usd,
+        latency_ms,
+        created_at: Utc::now(),
+    };
+    let id = cp.id;
+    if let Err(e) = h.pg.insert_checkpoint(&cp).await {
+        tracing::warn!(error = %e, "failed inserting checkpoint");
+        return None;
+    }
+    Some(id)
+}
+
+async fn execute_pipeline(
+    h: &OrchestratorHandle,
+    run: &mut WorkflowRun,
+    branch_id: Uuid,
+    query: &str,
+    max_sources: u32,
+    traceparent: &str,
+) -> Result<(), String> {
+    h.emit_frame(run.id, "RUN_STARTED", "plan", &format!("启动分布式研究任务：{query}"), serde_json::json!({ "topic_id": run.topic_id })).await?;
+
+    // 1. REAL 4D Budget check & gRPC call to intel-ingestor
+    run.usage.enforce(&run.budget).map_err(|e| e.to_string())?;
+    run.usage.turns_used += 1;
+    run.usage.tool_calls_used += 1;
+    run.status = "collecting".into();
+    h.pg.upsert_run(run).await.map_err(|e| e.to_string())?;
+
+    let t0 = Instant::now();
+    let mut ing_client = IngestionServiceClient::connect(h.ingestor_url.clone())
+        .await
+        .map_err(|e| format!("连接 intel-ingestor gRPC 失败：{e}"))?;
+    let ing_resp = ing_client
+        .search_and_ingest(SearchAndIngestRequest {
+            tenant_id: run.tenant_id.to_string(),
+            topic_id: run.topic_id.to_string(),
+            query: query.into(),
+            max_sources,
+            traceparent: traceparent.into(),
+        })
+        .await
+        .map_err(|e| format!("ingestor SearchAndIngest 失败：{e}"))?
+        .into_inner();
+
+    let cp_collect = record_checkpoint(
+        h, run, branch_id, None, "collect",
+        format!("gRPC 归档 {} 个 SeaweedFS Zstd 快照（去重 {}）", ing_resp.snapshots.len(), ing_resp.duplicate_count),
+        0, 0, 0, 0.0, t0.elapsed().as_millis() as i64,
+    ).await;
+    h.emit_frame(run.id, "STEP_FINISHED", "collect", &format!("已落盘 {} 个 Bronze 快照并写入 PG18 Outbox", ing_resp.snapshots.len()), serde_json::json!({ "snapshots": ing_resp.snapshots.len() })).await?;
+
+    // 2. Wait for async intel-decomposer (consuming NATS JetStream STREAM_RAW) to persist verified claims into PG18
+    run.status = "decomposing".into();
+    h.pg.upsert_run(run).await.map_err(|e| e.to_string())?;
+    let t1 = Instant::now();
+    h.emit_frame(run.id, "STEP_STARTED", "decompose", "等待 intel-decomposer 消费 JetStream 并回查原文入库 PG18…", serde_json::json!({})).await?;
+
+    let target_docs = ing_resp.snapshots.len().saturating_sub(ing_resp.duplicate_count as usize).max(1) as i64;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut verified_claims = Vec::new();
+    while Instant::now() < deadline {
+        let doc_cnt = h.pg.count_documents_for_topic(run.tenant_id, run.topic_id).await.unwrap_or(0);
+        verified_claims = h.pg.list_verified_claims_for_topic(run.tenant_id, run.topic_id, 20).await.unwrap_or_default();
+        if doc_cnt >= target_docs && !verified_claims.is_empty() {
+            break;
+        }
+        if !verified_claims.is_empty() && t1.elapsed() >= Duration::from_secs(12) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+
+    if verified_claims.is_empty() {
+        return Err("等待 intel-decomposer 超时：PG18 未产生任何通过逐字回查的核验断言（请确认 intel-decomposer 与 NATS 正常运行）".into());
+    }
+
+    let cp_dec = record_checkpoint(
+        h, run, branch_id, cp_collect, "decompose_and_verify",
+        format!("从 PG18 回收 {} 条已通过原文逐字回查的核验断言", verified_claims.len()),
+        0, 0, 0, 0.0, t1.elapsed().as_millis() as i64,
+    ).await;
+    h.emit_frame(run.id, "STEP_FINISHED", "decompose", &format!("回收 {} 条真核验断言", verified_claims.len()), serde_json::json!({ "verified_claims": verified_claims.len() })).await?;
+
+    // 3. Freeze REAL verified claims from PG18
+    run.status = "freezing".into();
+    let items: Vec<NumberedEvidence> = verified_claims
+        .into_iter()
+        .enumerate()
+        .map(|(i, (claim_id, title, url, tier, quote))| NumberedEvidence {
+            ref_code: format!("E{}", i + 1),
+            claim_id,
+            source_title: title,
+            canonical_url: url,
+            authority_tier: SourceAuthorityTier::from_u8(tier as u8),
+            verbatim_quote: quote,
+        })
+        .collect();
+    let bundle = FrozenEvidenceBundle::freeze(run.id, items);
+    run.evidence_bundle = Some(bundle.clone());
+    h.pg.upsert_run(run).await.map_err(|e| e.to_string())?;
+    h.emit_frame(run.id, "STATE_DELTA", "freeze", &format!("已冻结 {} 条不可变证据卡（{}…）", bundle.items.len(), &bundle.bundle_sha256[..12]), serde_json::json!({ "count": bundle.items.len() })).await?;
+
+    draft_and_audit(h, run, branch_id, cp_dec, &bundle, None).await
+}
+
+async fn draft_and_audit(
+    h: &OrchestratorHandle,
+    run: &mut WorkflowRun,
+    branch_id: Uuid,
+    parent_cp: Option<Uuid>,
+    bundle: &FrozenEvidenceBundle,
+    editorial_feedback: Option<&str>,
+) -> Result<(), String> {
+    run.usage.enforce(&run.budget).map_err(|e| e.to_string())?;
+    run.usage.turns_used += 1;
+    run.status = "drafting".into();
+    h.pg.upsert_run(run).await.map_err(|e| e.to_string())?;
+    let t2 = Instant::now();
+    h.emit_frame(run.id, "STEP_STARTED", "draft", "主笔 Agent 正基于冻结证据包流式成稿…", serde_json::json!({})).await?;
+
+    let evidence_text = bundle
+        .items
+        .iter()
+        .map(|e| format!("[{}] {}（{}）：“{}”", e.ref_code, e.source_title, e.authority_tier.label(), e.verbatim_quote))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = match editorial_feedback {
+        Some(fb) => format!("选题：{}\n编辑分叉指示：{fb}\n\n【冻结证据包（仅可引用以下编号）】\n{evidence_text}", run.objective),
+        None => format!("选题：{}\n\n【冻结证据包（仅可引用以下编号）】\n{evidence_text}", run.objective),
+    };
+
+    let tx_stream = h.tx.clone();
+    let seq_arc = h.seq.clone();
+    let rid = run.id;
+    let cb = move |delta: String| {
+        let seq = seq_arc.fetch_add(1, Ordering::Relaxed);
+        let _ = tx_stream.send(AgUiEventFrame {
+            seq,
+            run_id: rid.to_string(),
+            event_type: "TEXT_MESSAGE_CONTENT".into(),
+            node_id: "draft".into(),
+            message: String::new(),
+            payload_json: serde_json::json!({ "delta": delta }).to_string(),
+            emitted_at_ms: Utc::now().timestamp_millis(),
+        });
+    };
+
+    let llm_resp = h
+        .deepseek
+        .complete_stream(
+            LlmRequest {
+                static_system_prefix: WRITER_PREFIX.into(),
+                user_prompt: prompt,
+                temperature: if editorial_feedback.is_some() { 0.78 } else { 0.65 },
+                json_mode: false,
+                prefer_pro: true,
+            },
+            &cb,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    run.usage.input_tokens += llm_resp.input_tokens;
+    run.usage.cached_input_tokens += llm_resp.cached_input_tokens;
+    run.usage.output_tokens += llm_resp.output_tokens;
+    run.usage.cost_usd += llm_resp.cost_usd;
+
+    let audit = audit_article_citations(&llm_resp.content, bundle);
+    let title = llm_resp
+        .content
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim_start_matches('#').trim().to_string())
+        .unwrap_or_else(|| "未命名文章".into());
+    let article = ArticleDraft {
+        id: Uuid::now_v7(),
+        run_id: run.id,
+        topic_id: run.topic_id,
+        title,
+        markdown: llm_resp.content.clone(),
+        article_sha256: sha256_hex(llm_resp.content.as_bytes()),
+        valid_citations: audit.valid_refs.clone(),
+        invalid_citations: audit.invalid_refs.clone(),
+        citation_coverage: audit.coverage,
+        created_at: Utc::now(),
+    };
+    run.article = Some(article.clone());
+    record_checkpoint(
+        h, run, branch_id, parent_cp, "draft_and_review",
+        format!("成稿 {} 字，合法引用 {}，虚构引用 {}", article.markdown.chars().count(), audit.valid_refs.len(), audit.invalid_refs.len()),
+        llm_resp.input_tokens as i64, llm_resp.cached_input_tokens as i64, llm_resp.output_tokens as i64, llm_resp.cost_usd, t2.elapsed().as_millis() as i64,
+    ).await;
+
+    run.status = "awaiting_human_approval".into();
+    run.updated_at = Utc::now();
+    h.pg.upsert_run(run).await.map_err(|e| e.to_string())?;
+    h.emit_frame(run.id, "approval_required", "approval", "文章就绪并锁定 SHA-256，等待人工审批签发 Ed25519 令牌", serde_json::json!({
+        "article_id": article.id,
+        "article_sha256": article.article_sha256,
+        "citation_coverage": article.citation_coverage,
+    })).await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    obs_telemetry::init_json_tracing("intel-orchestrator");
+    let pg = Arc::new(PostgresStore::connect_from_env().await?);
+    let nats = Arc::new(NatsBus::connect_from_env().await?);
+    let deepseek = Arc::new(DeepSeekClient::from_env()?);
+    let authority = Arc::new(ApprovalAuthority::from_env_or_file(Path::new(".secrets/ed25519.key"))?);
+    let wechat = match WeChatDraftPublisher::from_env(authority.clone()) {
+        Ok(w) => {
+            tracing::info!("WeChat draft-only adapter enabled");
+            Some(Arc::new(w))
+        }
+        Err(e) => {
+            tracing::warn!(reason = %e, "WeChat draft-only adapter disabled (approval push will fail honestly until configured)");
+            None
+        }
+    };
+    let ingestor_url = std::env::var("INGESTOR_GRPC_URL").unwrap_or_else(|_| "http://127.0.0.1:50051".into());
+    let (tx, _) = broadcast::channel(2048);
+
+    let addr: SocketAddr = std::env::var("ORCHESTRATOR_BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:50052".into())
+        .parse()?;
+    tracing::info!(%addr, %ingestor_url, "intel-orchestrator gRPC server starting");
+    Server::builder()
+        .add_service(OrchestratorServiceServer::new(OrchestratorSvc {
+            pg,
+            nats,
+            deepseek,
+            authority,
+            wechat,
+            ingestor_url,
+            tx,
+            seq: AtomicU64::new(1),
+        }))
+        .serve(addr)
+        .await?;
+    Ok(())
+}

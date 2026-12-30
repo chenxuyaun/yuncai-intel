@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package intel.v1;
+
+service IngestionService {
+  rpc SearchAndIngest(SearchAndIngestRequest) returns (SearchAndIngestResponse);
+  rpc FetchUrl(FetchUrlRequest) returns (FetchUrlResponse);
+}
+
+message SearchAndIngestRequest {
+  string tenant_id = 1;
+  string topic_id = 2;
+  string query = 3;
+  uint32 max_sources = 4;
+  string traceparent = 5;
+}
+
+message IngestedSnapshotRef {
+  string snapshot_id = 1;
+  string canonical_url = 2;
+  string title = 3;
+  string site_name = 4;
+  string content_sha256 = 5;
+  string s3_bronze_uri = 6;
+  uint32 authority_tier = 7;
+  string source_provider = 8;
+}
+
+message SearchAndIngestResponse {
+  repeated IngestedSnapshotRef snapshots = 1;
+  uint32 duplicate_count = 2;
+}
+
+message FetchUrlRequest {
+  string tenant_id = 1;
+  string topic_id = 2;
+  string url = 3;
+  string traceparent = 4;
+}
+
+message FetchUrlResponse {
+  IngestedSnapshotRef snapshot = 1;
+  string content_type = 2;
+  uint64 raw_bytes = 3;
+}

@@ -1,0 +1,701 @@
+mod manifest;
+mod redaction;
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, State,
+    },
+    http::{HeaderMap, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Json,
+    },
+    routing::{get, post, put},
+    Router,
+};
+use chrono::Utc;
+use contracts_proto::intel::v1::{
+    orchestrator_service_client::OrchestratorServiceClient, BudgetPolicy as ProtoBudget,
+    ForkFromBundleRequest, GetWorkflowRequest, HumanApprovalRequest, StartWorkflowRequest,
+    StreamRunEventsRequest,
+};
+use domain_core::{audit_article_citations, clean_raw_text, ArticleDraft};
+use infra_clickhouse::ClickHouseClient;
+use infra_deepseek::DeepSeekClient;
+use infra_postgres::PostgresStore;
+use obs_telemetry::new_traceparent;
+use ports::{KnowledgeStorePort, LlmPort, LlmRequest, SearchPort};
+use serde::{Deserialize, Serialize};
+use shared_kernel::{default_tenant_id, sha256_hex};
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_stream::{wrappers::UnboundedReceiverStream, Stream, StreamExt};
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
+use utoipa::{OpenApi, ToSchema};
+use uuid::Uuid;
+
+const ASSISTANT_SYSTEM_PREFIX: &str = r#"你是「云说助手」，直接连接 PostgreSQL 18 真实情报库。
+原则：
+1. 说人话、抓重点、直接给结论与可拿走的成品。
+2. 事实与数据严格基于上下文里的冻结证据包 [E#]、真实指标与本次联网补充；没有证据支撑就坦诚说明。
+3. 当用户要求拟标题、改写开头、提炼观点、转小红书文案或润色全文时，直接输出成品。"#;
+
+#[derive(Clone)]
+struct GatewayState {
+    pg: Arc<PostgresStore>,
+    ch: Option<Arc<ClickHouseClient>>,
+    deepseek: Option<Arc<DeepSeekClient>>,
+    http: reqwest::Client,
+    nats_monitor_url: String,
+    orchestrator_grpc_url: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct HealthDto {
+    ok: bool,
+    service: String,
+    postgres_connected: bool,
+    clickhouse_enabled: bool,
+    deepseek_configured: bool,
+    freepublish_blocked: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+struct CreateRunDto {
+    title: String,
+    query: Option<String>,
+    objective: Option<String>,
+    max_sources: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+struct ApprovalDto {
+    approver_user_id: String,
+    approved: bool,
+    comment: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+struct ForkDto {
+    editorial_feedback: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+struct UpdateArticleDto {
+    title: Option<String>,
+    markdown: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+struct AssistantMsgDto {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+struct AssistantChatDto {
+    run_id: Option<Uuid>,
+    message: String,
+    #[serde(default)]
+    history: Vec<AssistantMsgDto>,
+    #[serde(default)]
+    search_web: bool,
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "Yuncai Intel Distributed OpenAPI", version = "2.0.0"),
+    paths(health, command_overview, architecture_manifest, start_run, get_run, get_run_trace, fork_run, update_article, decide_approval),
+    components(schemas(HealthDto, CreateRunDto, ApprovalDto, ForkDto, UpdateArticleDto, AssistantChatDto, AssistantMsgDto))
+)]
+struct ApiDoc;
+
+#[utoipa::path(get, path = "/api/v1/architecture/manifest", responses((status = 200)))]
+async fn architecture_manifest() -> impl IntoResponse {
+    let m = manifest::build_live_manifest();
+    (StatusCode::OK, Json(m)).into_response()
+}
+
+#[utoipa::path(get, path = "/api/v1/health", responses((status = 200, body = HealthDto)))]
+async fn health(State(st): State<GatewayState>) -> Json<HealthDto> {
+    Json(HealthDto {
+        ok: true,
+        service: "intel-gateway".into(),
+        postgres_connected: true,
+        clickhouse_enabled: st.ch.is_some(),
+        deepseek_configured: st.deepseek.is_some(),
+        freepublish_blocked: true,
+    })
+}
+
+async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
+}
+
+#[utoipa::path(get, path = "/api/v1/command/overview", responses((status = 200)))]
+async fn command_overview(State(st): State<GatewayState>) -> impl IntoResponse {
+    match st.pg.fetch_full_dashboard_overview(default_tenant_id()).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[utoipa::path(post, path = "/api/v1/runs", request_body = CreateRunDto, responses((status = 202)))]
+async fn start_run(State(st): State<GatewayState>, Json(body): Json<CreateRunDto>) -> impl IntoResponse {
+    let title = body.title.trim().to_string();
+    if title.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "选题标题不能为空" }))).into_response();
+    }
+    let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("连接 orchestrator gRPC 失败：{e}") }))).into_response(),
+    };
+    let resp = client
+        .start_workflow(StartWorkflowRequest {
+            tenant_id: default_tenant_id().to_string(),
+            topic_title: title.clone(),
+            query: body.query.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| title.clone()),
+            objective: body.objective.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| title.clone()),
+            max_sources: body.max_sources.unwrap_or(5),
+            budget: Some(ProtoBudget {
+                max_turns: 16,
+                max_tool_calls: 24,
+                max_total_tokens: 250_000,
+                max_cost_usd: 1.5,
+            }),
+            idempotency_key: Uuid::now_v7().to_string(),
+            traceparent: new_traceparent(),
+        })
+        .await;
+    match resp {
+        Ok(r) => {
+            let inner = r.into_inner();
+            (StatusCode::ACCEPTED, Json(serde_json::json!({
+                "run_id": inner.run_id,
+                "topic_id": inner.topic_id,
+                "status": inner.status
+            }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+    }
+}
+
+#[utoipa::path(get, path = "/api/v1/runs/{run_id}", responses((status = 200)))]
+async fn get_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
+    let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    match client
+        .get_workflow(GetWorkflowRequest {
+            tenant_id: default_tenant_id().to_string(),
+            run_id: run_id.to_string(),
+        })
+        .await
+    {
+        Ok(r) => {
+            let parsed: serde_json::Value = serde_json::from_str(&r.into_inner().run_json).unwrap_or_default();
+            (StatusCode::OK, Json(parsed)).into_response()
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+    }
+}
+
+#[utoipa::path(get, path = "/api/v1/runs/{run_id}/trace", responses((status = 200)))]
+async fn get_run_trace(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
+    let mut trace = match st.pg.fetch_run_trace(default_tenant_id(), run_id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let nats_url = format!("{}/jsz?streams=true&consumers=true", st.nats_monitor_url.trim_end_matches('/'));
+    let nats_info = match st.http.get(&nats_url).timeout(Duration::from_millis(1500)).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+            Ok(raw) => {
+                let mut streams = Vec::new();
+                if let Some(arr) = raw.pointer("/account_details/0/stream_detail").and_then(|v| v.as_array()) {
+                    for s in arr {
+                        let consumers: Vec<serde_json::Value> = s
+                            .get("consumer_detail")
+                            .and_then(|v| v.as_array())
+                            .map(|cs| {
+                                cs.iter()
+                                    .map(|c| serde_json::json!({
+                                        "name": c["name"],
+                                        "delivered": c.pointer("/delivered/stream_seq"),
+                                        "ack_floor": c.pointer("/ack_floor/stream_seq"),
+                                        "num_ack_pending": c["num_ack_pending"],
+                                        "num_redelivered": c["num_redelivered"],
+                                        "num_pending": c["num_pending"],
+                                    }))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        streams.push(serde_json::json!({
+                            "name": s["name"],
+                            "messages": s.pointer("/state/messages"),
+                            "bytes": s.pointer("/state/bytes"),
+                            "consumers": consumers,
+                        }));
+                    }
+                }
+                serde_json::json!({
+                    "available": true,
+                    "streams": streams,
+                    "total_messages": raw["messages"],
+                    "total_bytes": raw["bytes"],
+                })
+            }
+            Err(e) => serde_json::json!({ "available": false, "error": e.to_string() }),
+        },
+        Ok(resp) => serde_json::json!({ "available": false, "error": format!("HTTP {}", resp.status()) }),
+        Err(e) => serde_json::json!({ "available": false, "error": e.to_string() }),
+    };
+
+    if let Some(obj) = trace.as_object_mut() {
+        let mut total_masked = 0usize;
+        let mut cats = std::collections::BTreeSet::new();
+        if let Some(arr) = obj.get_mut("outbox_events").and_then(|v| v.as_array_mut()) {
+            for item in arr.iter_mut() {
+                if let Some(payload) = item.get_mut("payload") {
+                    let s = redaction::redact_json_value(payload);
+                    total_masked += s.masked_count;
+                    cats.extend(s.categories);
+                }
+            }
+        }
+        if let Some(arr) = obj.get_mut("audits").and_then(|v| v.as_array_mut()) {
+            for item in arr.iter_mut() {
+                if let Some(payload) = item.get_mut("payload") {
+                    let s = redaction::redact_json_value(payload);
+                    total_masked += s.masked_count;
+                    cats.extend(s.categories);
+                }
+            }
+        }
+        obj.insert(
+            "redaction_summary".into(),
+            serde_json::json!({
+                "masked_count": total_masked,
+                "categories": cats.into_iter().collect::<Vec<_>>(),
+                "mode": "server_side_regex_and_key_filter",
+            }),
+        );
+        obj.insert("nats".into(), nats_info);
+        obj.insert(
+            "gateway".into(),
+            serde_json::json!({
+                "service": "intel-gateway",
+                "postgres_connected": true,
+                "clickhouse_enabled": st.ch.is_some(),
+                "deepseek_configured": st.deepseek.is_some(),
+                "freepublish_blocked": true,
+                "orchestrator_grpc_url": st.orchestrator_grpc_url,
+            }),
+        );
+    }
+    (StatusCode::OK, Json(trace)).into_response()
+}
+
+#[utoipa::path(post, path = "/api/v1/runs/{run_id}/fork", request_body = ForkDto, responses((status = 202)))]
+async fn fork_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>, Json(body): Json<ForkDto>) -> impl IntoResponse {
+    let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    match client
+        .fork_from_bundle(ForkFromBundleRequest {
+            tenant_id: default_tenant_id().to_string(),
+            source_run_id: run_id.to_string(),
+            editorial_feedback: body.editorial_feedback,
+        })
+        .await
+    {
+        Ok(r) => {
+            let i = r.into_inner();
+            (StatusCode::ACCEPTED, Json(serde_json::json!({
+                "run_id": i.run_id,
+                "topic_id": i.topic_id,
+                "status": i.status
+            }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+    }
+}
+
+#[utoipa::path(put, path = "/api/v1/runs/{run_id}/article", request_body = UpdateArticleDto, responses((status = 200)))]
+async fn update_article(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    Json(body): Json<UpdateArticleDto>,
+) -> impl IntoResponse {
+    let clean_md = body.markdown.trim().to_string();
+    if clean_md.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "正文不能为空" }))).into_response();
+    }
+    let mut run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let title = body
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            clean_md
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim_start_matches('#').trim().to_string())
+        })
+        .unwrap_or_else(|| "未命名文章".into());
+
+    let (valid_citations, invalid_citations, citation_coverage) = if let Some(bundle) = &run.evidence_bundle {
+        let audit = audit_article_citations(&clean_md, bundle);
+        (audit.valid_refs, audit.invalid_refs, audit.coverage)
+    } else {
+        (Vec::new(), Vec::new(), 1.0)
+    };
+    let article_id = run.article.as_ref().map(|a| a.id).unwrap_or_else(Uuid::now_v7);
+    let new_hash = sha256_hex(clean_md.as_bytes());
+    run.article = Some(ArticleDraft {
+        id: article_id,
+        run_id: run.id,
+        topic_id: run.topic_id,
+        title,
+        markdown: clean_md,
+        article_sha256: new_hash.clone(),
+        valid_citations,
+        invalid_citations,
+        citation_coverage,
+        created_at: Utc::now(),
+    });
+    run.status = "awaiting_human_approval".into();
+    run.updated_at = Utc::now();
+
+    if let Err(e) = st.pg.upsert_run(&run).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            "editor_assistant",
+            "article_edited_rehash",
+            article_id,
+            serde_json::json!({ "article_sha256": new_hash }),
+        )
+        .await;
+    (StatusCode::OK, Json(run)).into_response()
+}
+
+#[utoipa::path(post, path = "/api/v1/runs/{run_id}/approval", request_body = ApprovalDto, responses((status = 200)))]
+async fn decide_approval(State(st): State<GatewayState>, Path(run_id): Path<Uuid>, Json(body): Json<ApprovalDto>) -> impl IntoResponse {
+    let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    match client
+        .submit_human_approval(HumanApprovalRequest {
+            tenant_id: default_tenant_id().to_string(),
+            run_id: run_id.to_string(),
+            approver_user_id: body.approver_user_id,
+            approved: body.approved,
+            comment: body.comment.unwrap_or_default(),
+        })
+        .await
+    {
+        Ok(r) => {
+            let i = r.into_inner();
+            (StatusCode::OK, Json(serde_json::json!({
+                "run_status": i.run_status,
+                "draft_id": i.draft_id,
+                "publish_mode": i.publish_mode,
+                "audit_entry_hash": i.audit_entry_hash,
+            }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+    }
+}
+
+/// Real gRPC-to-SSE bridge streaming AG-UI 1.0 frames from `intel-orchestrator`.
+async fn stream_run_events(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let last_event_seq: u64 = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut client = OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone())
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let grpc_stream = client
+        .stream_run_events(StreamRunEventsRequest {
+            tenant_id: default_tenant_id().to_string(),
+            run_id: run_id.to_string(),
+            last_event_seq,
+        })
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .into_inner();
+
+    let sse = grpc_stream.filter_map(|item| match item {
+        Ok(frame) => {
+            let data = serde_json::json!({
+                "seq": frame.seq,
+                "run_id": frame.run_id,
+                "event_type": frame.event_type,
+                "node_id": frame.node_id,
+                "message": frame.message,
+                "payload": serde_json::from_str::<serde_json::Value>(&frame.payload_json).unwrap_or_default(),
+                "emitted_at_ms": frame.emitted_at_ms,
+            })
+            .to_string();
+            Some(Ok(Event::default().id(frame.seq.to_string()).event(frame.event_type).data(data)))
+        }
+        Err(_) => None,
+    });
+    Ok(Sse::new(sse).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+/// Real streaming assistant grounded in PostgreSQL 18 evidence & optional DeepSeek live web search.
+async fn assistant_chat(
+    State(st): State<GatewayState>,
+    Json(body): Json<AssistantChatDto>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let pg = st.pg.clone();
+    let ds = st.deepseek.clone();
+
+    tokio::spawn(async move {
+        let Some(deepseek) = ds else {
+            let _ = tx.send(Event::default().event("error").data(serde_json::json!({ "error": "intel-gateway 未配置 DEEPSEEK_API_KEY" }).to_string()));
+            return;
+        };
+
+        let ov = pg.fetch_full_dashboard_overview(default_tenant_id()).await.unwrap_or_default();
+        let active_run = body
+            .run_id
+            .and_then(|id| ov["runs"].as_array().and_then(|arr| arr.iter().find(|r| r["id"].as_str() == Some(&id.to_string())).cloned()))
+            .or_else(|| ov["runs"].as_array().and_then(|arr| arr.first().cloned()));
+
+        let mut added_sources = 0usize;
+        let mut fresh_block = String::new();
+        if body.search_web
+            && let Ok(hits) = deepseek.search(&body.message, 4).await
+        {
+            added_sources = hits.len();
+            fresh_block = hits
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let body = clean_raw_text(h.content.as_deref().unwrap_or(&h.snippet)).clean_text;
+                    let excerpt: String = body.chars().take(240).collect();
+                    format!("[新资料{}] {}（{}）：{}", i + 1, h.title, h.site_name.as_deref().unwrap_or("网页"), excerpt)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+
+        let evidence_text = active_run
+            .as_ref()
+            .and_then(|r| r.pointer("/evidence_bundle/items").and_then(|v| v.as_array()))
+            .map(|items| {
+                items
+                    .iter()
+                    .take(14)
+                    .map(|e| format!("[{}] {}：“{}”", e["ref_code"].as_str().unwrap_or("E?"), e["source_title"].as_str().unwrap_or(""), e["verbatim_quote"].as_str().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+
+        let article_text = active_run
+            .as_ref()
+            .and_then(|r| r.pointer("/article/markdown").and_then(|v| v.as_str()))
+            .unwrap_or("（当前尚未生成文章）");
+
+        let history_text = body
+            .history
+            .iter()
+            .rev()
+            .take(8)
+            .rev()
+            .map(|m| format!("{}: {}", if m.role == "user" { "用户" } else { "助手" }, m.content))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let prompt = [
+            if evidence_text.is_empty() { String::new() } else { format!("【冻结证据包】\n{evidence_text}") },
+            if fresh_block.is_empty() { String::new() } else { format!("【本次联网补充资料】\n{fresh_block}") },
+            format!("【当前文章】\n{article_text}"),
+            if history_text.is_empty() { String::new() } else { format!("【最近对话】\n{history_text}") },
+            format!("【用户请求】\n{}", body.message.trim()),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+        let tx_delta = tx.clone();
+        let cb = move |delta: String| {
+            let _ = tx_delta.send(Event::default().event("delta").data(serde_json::json!({ "delta": delta }).to_string()));
+        };
+        match deepseek
+            .complete_stream(
+                LlmRequest {
+                    static_system_prefix: ASSISTANT_SYSTEM_PREFIX.into(),
+                    user_prompt: prompt,
+                    temperature: 0.6,
+                    json_mode: false,
+                    prefer_pro: false,
+                },
+                &cb,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let _ = tx.send(Event::default().event("done").data(serde_json::json!({
+                    "added_sources": added_sources,
+                    "input_tokens": resp.input_tokens,
+                    "output_tokens": resp.output_tokens,
+                    "cost_usd": resp.cost_usd,
+                }).to_string()));
+            }
+            Err(e) => {
+                let _ = tx.send(Event::default().event("error").data(serde_json::json!({ "error": e.to_string() }).to_string()));
+            }
+        }
+    });
+
+    Sse::new(UnboundedReceiverStream::new(rx).map(Ok)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+/// Stateless read-only MCP endpoint (2026-07-28 Streamable HTTP convention).
+/// SECURITY: Physically exposes NO draft/publish side-effect tools.
+async fn mcp_endpoint(State(st): State<GatewayState>, Json(req): Json<serde_json::Value>) -> Json<serde_json::Value> {
+    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or_default();
+    let result = match method {
+        "initialize" => serde_json::json!({
+            "protocolVersion": "2026-07-28",
+            "serverInfo": { "name": "yuncai-intel-mcp", "version": "2.0.0" },
+            "capabilities": { "tools": {} }
+        }),
+        "tools/list" => serde_json::json!({
+            "tools": [
+                {
+                    "name": "intel_command_overview",
+                    "description": "从 PostgreSQL 18 读取数字大屏实时态势、实体指标、矛盾候选与审计链（只读）",
+                    "inputSchema": { "type": "object", "properties": {} }
+                }
+            ]
+        }),
+        "tools/call" => {
+            let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or_default();
+            if name == "intel_command_overview" {
+                match st.pg.fetch_full_dashboard_overview(default_tenant_id()).await {
+                    Ok(v) => serde_json::json!({ "content": [{ "type": "text", "text": v.to_string() }] }),
+                    Err(e) => serde_json::json!({ "isError": true, "content": [{ "type": "text", "text": e.to_string() }] }),
+                }
+            } else {
+                serde_json::json!({ "isError": true, "content": [{ "type": "text", "text": format!("未注册或已禁止的 MCP 工具：{name}") }] })
+            }
+        }
+        _ => serde_json::json!({ "error": format!("Unsupported method: {method}") }),
+    };
+    Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// Real WebSocket telemetry channel pushing PG18 dashboard snapshots every 2s.
+async fn ws_command(ws: WebSocketUpgrade, State(st): State<GatewayState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, st))
+}
+
+async fn handle_ws(mut socket: WebSocket, st: GatewayState) {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tick.tick().await;
+        match st.pg.fetch_full_dashboard_overview(default_tenant_id()).await {
+            Ok(val) => {
+                if socket.send(Message::Text(val.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "ws telemetry query failed");
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    obs_telemetry::init_json_tracing("intel-gateway");
+    let pg = Arc::new(PostgresStore::connect_from_env().await?);
+    let ch = ClickHouseClient::from_env().ok().map(Arc::new);
+    let deepseek = DeepSeekClient::from_env().ok().map(Arc::new);
+    let orchestrator_grpc_url = std::env::var("ORCHESTRATOR_GRPC_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:50052".into());
+    let nats_monitor_url = std::env::var("NATS_MONITOR_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8222".into());
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+
+    let state = GatewayState {
+        pg,
+        ch,
+        deepseek,
+        http,
+        nats_monitor_url,
+        orchestrator_grpc_url,
+    };
+
+    let api = Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/openapi.json", get(openapi_json))
+        .route("/api/v1/architecture/manifest", get(architecture_manifest))
+        .route("/api/v1/command/overview", get(command_overview))
+        .route("/api/v1/runs", post(start_run))
+        .route("/api/v1/runs/{run_id}", get(get_run))
+        .route("/api/v1/runs/{run_id}/trace", get(get_run_trace))
+        .route("/api/v1/runs/{run_id}/fork", post(fork_run))
+        .route("/api/v1/runs/{run_id}/article", put(update_article))
+        .route("/api/v1/runs/{run_id}/approval", post(decide_approval))
+        .route("/api/v1/runs/{run_id}/stream", get(stream_run_events))
+        .route("/api/v1/assistant/chat", post(assistant_chat))
+        .route("/mcp", post(mcp_endpoint))
+        .route("/ws/command", get(ws_command))
+        .with_state(state);
+
+    let web_dist = PathBuf::from("web/dist");
+    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
+    let app = if web_dist.join("index.html").exists() {
+        api.fallback_service(
+            ServeDir::new(&web_dist).not_found_service(ServeFile::new(web_dist.join("index.html"))),
+        )
+        .layer(cors)
+    } else {
+        api.layer(cors)
+    };
+
+    let addr: SocketAddr = std::env::var("GATEWAY_BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:8088".into())
+        .parse()?;
+    tracing::info!(%addr, "intel-gateway BFF starting");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}

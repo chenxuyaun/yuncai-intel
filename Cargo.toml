@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shared-kernel",
+    "crates/contracts-proto",
+    "crates/domain-core",
+    "crates/ports",
+    "crates/infra-ssrf",
+    "crates/infra-deepseek",
+    "crates/infra-postgres",
+    "crates/infra-nats",
+    "crates/infra-seaweedfs",
+    "crates/infra-clickhouse",
+    "crates/infra-wechat",
+    "crates/obs-telemetry",
+    "services/intel-ingestor",
+    "services/intel-decomposer",
+    "services/intel-orchestrator",
+    "services/intel-gateway",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+async-nats = "0.38"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros", "ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+clickhouse = { version = "0.13", features = ["uuid", "time"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+futures-util = "0.3"
+hex = "0.4"
+prost = "0.13"
+prost-types = "0.13"
+protox = "0.7"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tonic = { version = "0.12", features = ["transport"] }
+tonic-build = "0.12"
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+url = "2"
+utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+zstd = "0.13"
+
+shared-kernel = { path = "crates/shared-kernel" }
+contracts-proto = { path = "crates/contracts-proto" }
+domain-core = { path = "crates/domain-core" }
+ports = { path = "crates/ports" }
+infra-ssrf = { path = "crates/infra-ssrf" }
+infra-deepseek = { path = "crates/infra-deepseek" }
+infra-postgres = { path = "crates/infra-postgres" }
+infra-nats = { path = "crates/infra-nats" }
+infra-seaweedfs = { path = "crates/infra-seaweedfs" }
+infra-clickhouse = { path = "crates/infra-clickhouse" }
+infra-wechat = { path = "crates/infra-wechat" }
+obs-telemetry = { path = "crates/obs-telemetry" }
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 16
+strip = true

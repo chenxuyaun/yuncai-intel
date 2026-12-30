@@ -1,0 +1,21 @@
+[package]
+name = "intel-ingestor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+contracts-proto.workspace = true
+domain-core.workspace = true
+infra-deepseek.workspace = true
+infra-nats.workspace = true
+infra-postgres.workspace = true
+infra-seaweedfs.workspace = true
+obs-telemetry.workspace = true
+ports.workspace = true
+shared-kernel.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+uuid.workspace = true

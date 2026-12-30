@@ -1,0 +1,14 @@
+[package]
+name = "contracts-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+prost.workspace = true
+prost-types.workspace = true
+tonic.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-build.workspace = true
