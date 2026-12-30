@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { extractDraftModelLabel } from './utils/traceHelpers';
 import {
   Background,
   BackgroundVariant,
@@ -459,8 +460,8 @@ export default function App() {
         case 'writer': {
           const x = cp('draft_and_review');
           if (!r.article) return '等待成稿';
-          const m = x?.summary?.match(/模型\s+([^\s]+)/)?.[1];
-          return `引用 ${Math.round(r.article.citation_coverage * 100)}%${x ? ` · ${(x.latency_ms / 1000).toFixed(2)}s` : ''}${m ? ` · ${m.split('/').pop()}` : ''}`;
+          const m = extractDraftModelLabel(x?.summary);
+          return `引用 ${Math.round(r.article.citation_coverage * 100)}%${x ? ` · ${(x.latency_ms / 1000).toFixed(2)}s` : ''}${m ? ` · ${m}` : ''}`;
         }
         case 'ed25519':
           return r.status === 'awaiting_human_approval'

@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { ARCH_EDGES, ARCH_NODES, type ArchNodeDef, type RuntimeStatus } from '../data/archData';
+import { pickLatestAuditByAction } from '../utils/traceHelpers';
 import type { EventFrameLite, RunTraceData } from '../types';
 
 type TabId = 'summary' | 'runtime' | 'redacted' | 'contract';
@@ -731,9 +732,7 @@ export function NodeInspector({
             )}
 
             {node.id === 'ed25519' && (() => {
-              const latestVerify = [...(trace?.audits ?? [])]
-                .sort((a, b) => b.seq_id - a.seq_id)
-                .find((a) => a.action === 'verify_review_completed');
+              const latestVerify = pickLatestAuditByAction(trace?.audits, 'verify_review_completed');
               const vp = latestVerify?.payload as
                 | { verdict?: string; issue_count?: number; summary?: string; model?: string; issues?: { type?: string; excerpt?: string; reason?: string }[] }
                 | undefined;
@@ -812,9 +811,7 @@ export function NodeInspector({
             })()}
 
             {node.id === 'wechat-draft' && (() => {
-              const lastPush = [...(trace?.audits ?? [])]
-                .sort((a, b) => b.seq_id - a.seq_id)
-                .find((a) => a.action === 'wechat_draft_add_only');
+              const lastPush = pickLatestAuditByAction(trace?.audits, 'wechat_draft_add_only');
               const coverSource = (lastPush?.payload as { cover_source?: string } | undefined)?.cover_source;
               return (
                 <section className="insp-section">

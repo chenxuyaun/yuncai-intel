@@ -29,16 +29,7 @@ struct IngestorSvc {
 impl IngestorSvc {
     async fn current_search_client(&self) -> Result<Arc<DeepSeekClient>, Status> {
         if let Some((spec, key)) = self.router.active_provider_spec("deepseek").await
-            && let Ok(c) = DeepSeekClient::from_parts(
-                spec.base_url,
-                key,
-                spec.models
-                    .iter()
-                    .find(|m| m.enabled && m.purpose == "chat")
-                    .map(|m| m.id.clone())
-                    .unwrap_or_else(|| "deepseek-chat".into()),
-                "deepseek-chat".into(),
-            )
+            && let Ok(c) = DeepSeekClient::from_parts(spec.base_url, key)
         {
             return Ok(Arc::new(c));
         }

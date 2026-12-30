@@ -1,0 +1,644 @@
+use crate::state::{
+    ApprovalDto, CoverDto, CreateRunDto, DeriveDto, ForkDto, GatewayState, HealthDto,
+    UpdateArticleDto,
+};
+use crate::{manifest, redaction};
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Json,
+    },
+};
+use chrono::Utc;
+use contracts_proto::intel::v1::{
+    orchestrator_service_client::OrchestratorServiceClient, BudgetPolicy as ProtoBudget,
+    ForkFromBundleRequest, GetWorkflowRequest, HumanApprovalRequest, StartWorkflowRequest,
+    StreamRunEventsRequest,
+};
+use domain_core::{audit_article_citations, ArticleDraft};
+use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
+use shared_kernel::{default_tenant_id, sha256_hex};
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio_stream::{Stream, StreamExt};
+use utoipa::OpenApi;
+use uuid::Uuid;
+
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "Yuncai Intel Distributed OpenAPI", version = "2.0.0"),
+    paths(health, command_overview, architecture_manifest, preview_snapshot, derive_platform, generate_cover, start_run, get_run, get_run_trace, fork_run, update_article, decide_approval),
+    components(schemas(HealthDto, CreateRunDto, DeriveDto, CoverDto, ApprovalDto, ForkDto, UpdateArticleDto, crate::state::AssistantChatDto, crate::state::AssistantMsgDto))
+)]
+pub struct ApiDoc;
+
+#[utoipa::path(post, path = "/api/v1/runs/{run_id}/derive", request_body = DeriveDto, responses((status = 200)))]
+pub async fn derive_platform(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    Json(body): Json<DeriveDto>,
+) -> impl IntoResponse {
+    if !st.router.has_ready_provider(ModelRole::Assist).await {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置可用对话供应商或 API Key" }))).into_response();
+    }
+    let run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let Some(article) = &run.article else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "任务尚未生成文章，无法派生" }))).into_response();
+    };
+
+    let valid_codes: std::collections::HashSet<String> = run
+        .evidence_bundle
+        .as_ref()
+        .map(|b| b.items.iter().map(|i| i.ref_code.clone()).collect())
+        .unwrap_or_default();
+
+    let platform = body.platform.trim().to_lowercase();
+    let (sys_prefix, platform_label, compliance_mode) = match platform.as_str() {
+        "xiaohongshu" => (
+            r#"你是小红书科技内容编辑。只输出合法 JSON 对象：
+{ "title": "≤20字抓人标题", "body": "短段分行、有情绪钩子和实用清单，保留 [E#] 引用", "tags": ["标签1", "标签2", "标签3"], "cover_prompt": "适合封面生图的简洁中文画面描述（无文字）", "cited_refs": ["E1"] }
+严禁编造不在正文/证据包里的 [E#] 编号或数据。"#,
+            "小红书图文",
+            "manual-copy",
+        ),
+        "x_thread" => (
+            r#"你是 X (Twitter) 技术专栏作者。只输出合法 JSON 对象：
+{ "tweets": ["1/ 首条强钩子 ≤240字", "2/ 核心事实与 [E#]", "3/ 工程权衡与收束"], "cover_prompt": "简洁现代科技插画封面描述（无文字）", "cited_refs": ["E1"] }
+生成 3-5 条推文。严禁编造不在证据包里的 [E#] 编号或数据。"#,
+            "X 线程",
+            "manual-clipboard",
+        ),
+        _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "platform 仅支持 xiaohongshu 或 x_thread" }))).into_response(),
+    };
+
+    let tone_note = body.tone.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("克制专业、有信息密度");
+    let user_prompt = format!(
+        "派生平台：{platform_label}\n语气：{tone_note}\n允许引用编号：{:?}\n\n【原文章】\n{}",
+        valid_codes, article.markdown
+    );
+
+    let llm_resp = match st
+        .router
+        .complete(LlmRequest {
+            role: ModelRole::Assist,
+            static_system_prefix: sys_prefix.into(),
+            user_prompt,
+            temperature: 0.65,
+            json_mode: true,
+            prefer_pro: false,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let mut derived: serde_json::Value = match serde_json::from_str(&llm_resp.content) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("派生 JSON 解析失败：{e}") }))).into_response(),
+    };
+
+    let raw_refs: Vec<String> = derived
+        .get("cited_refs")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let kept_refs: Vec<String> = raw_refs.iter().filter(|c| valid_codes.contains(*c)).cloned().collect();
+    let dropped_refs: Vec<String> = raw_refs.iter().filter(|c| !valid_codes.contains(*c)).cloned().collect();
+
+    if let Some(obj) = derived.as_object_mut() {
+        obj.insert("platform".into(), serde_json::json!(platform));
+        obj.insert("compliance_mode".into(), serde_json::json!(compliance_mode));
+        obj.insert("valid_refs".into(), serde_json::json!(kept_refs));
+        obj.insert("dropped_refs".into(), serde_json::json!(dropped_refs));
+        obj.insert("cost_usd".into(), serde_json::json!(llm_resp.cost_usd));
+        obj.insert("source_article_sha256".into(), serde_json::json!(article.article_sha256));
+    }
+
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            "editor_assistant",
+            "platform_derived",
+            article.id,
+            serde_json::json!({ "platform": platform, "compliance_mode": compliance_mode, "valid_refs": kept_refs }),
+        )
+        .await;
+
+    (StatusCode::OK, Json(derived)).into_response()
+}
+
+#[utoipa::path(post, path = "/api/v1/runs/{run_id}/cover", request_body = CoverDto, responses((status = 200)))]
+pub async fn generate_cover(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    Json(body): Json<CoverDto>,
+) -> impl IntoResponse {
+    if !st.router.has_ready_provider(ModelRole::Image).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "未配置可用生图服务：请在模型中心配置默认生图通道与 API Key（不伪造假封面）",
+                "required_env": ["MUSE2API_BASE_URL", "MUSE2API_API_KEY"]
+            })),
+        )
+            .into_response();
+    }
+    let Some(seaweed) = &st.seaweed else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置 SEAWEEDFS_S3_URL" }))).into_response();
+    };
+    let run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let prompt = body
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let t = run.article.as_ref().map(|a| a.title.as_str()).unwrap_or(&run.objective);
+            format!("极简瑞士工程美学插画封面，无任何文字，主题：{t}，浅灰白与靛蓝青绿点缀，留白克制，专业出版质感")
+        });
+    let size = body.size.as_deref().unwrap_or("1280x544");
+    let img = match st
+        .router
+        .generate(ImageGenRequest {
+            prompt,
+            size: size.to_string(),
+            style_hint: None,
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let img_bytes = img.bytes;
+    let key = format!("{}/covers/{run_id}.png", run.tenant_id);
+    let s3_uri = match seaweed.put_raw_object(&key, &img.content_type, &img_bytes).await {
+        Ok(u) => u,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            &img.provider_id,
+            "cover_generated",
+            run.article.as_ref().map(|a| a.id).unwrap_or(run.id),
+            serde_json::json!({
+                "s3_uri": s3_uri,
+                "bytes": img_bytes.len(),
+                "size": size,
+                "provider_id": img.provider_id,
+                "model": img.model,
+                "latency_ms": img.latency_ms,
+                "pricing_unknown": img.pricing_unknown,
+            }),
+        )
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "run_id": run_id,
+            "s3_uri": s3_uri,
+            "bytes": img_bytes.len(),
+            "provider_id": img.provider_id,
+            "model": img.model,
+            "latency_ms": img.latency_ms,
+            "preview_url": format!("/api/v1/runs/{run_id}/cover")
+        })),
+    )
+        .into_response()
+}
+
+pub async fn get_cover(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
+    let Some(seaweed) = &st.seaweed else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "seaweedfs not configured").into_response();
+    };
+    let key = format!("{}/covers/{run_id}.png", default_tenant_id());
+    match seaweed.get_raw_object(&key).await {
+        Ok(bytes) => {
+            let ct = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                "image/jpeg"
+            } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                "image/webp"
+            } else {
+                "image/png"
+            };
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, ct)],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "cover not generated").into_response(),
+    }
+}
+
+#[utoipa::path(get, path = "/api/v1/snapshots/{snapshot_id}/preview", responses((status = 200)))]
+pub async fn preview_snapshot(State(st): State<GatewayState>, Path(snapshot_id): Path<Uuid>) -> impl IntoResponse {
+    let Some(seaweed) = &st.seaweed else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置 SEAWEEDFS_S3_URL" }))).into_response();
+    };
+    let Some((canonical_url, s3_uri, sha256, tier)) = st
+        .pg
+        .get_snapshot_uri(default_tenant_id(), snapshot_id)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "快照不存在" }))).into_response();
+    };
+
+    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+    match seaweed.get_zstd_bounded(&s3_uri, MAX_PREVIEW_BYTES).await {
+        Ok((bytes, truncated)) => {
+            let mut body_val = serde_json::json!({
+                "snapshot_id": snapshot_id,
+                "canonical_url": canonical_url,
+                "s3_bronze_uri": s3_uri,
+                "content_sha256": sha256,
+                "authority_tier": tier,
+                "truncated": truncated,
+                "byte_len": bytes.len(),
+                "text": String::from_utf8_lossy(&bytes).chars().take(12_000).collect::<String>(),
+            });
+            let redaction = redaction::redact_json_value(&mut body_val);
+            if let Some(obj) = body_val.as_object_mut() {
+                obj.insert("redaction_summary".into(), serde_json::to_value(redaction).unwrap_or_default());
+            }
+            (StatusCode::OK, Json(body_val)).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[utoipa::path(get, path = "/api/v1/architecture/manifest", responses((status = 200)))]
+pub async fn architecture_manifest() -> impl IntoResponse {
+    (StatusCode::OK, Json(manifest::build_live_manifest())).into_response()
+}
+
+#[utoipa::path(get, path = "/api/v1/health", responses((status = 200, body = HealthDto)))]
+pub async fn health(State(st): State<GatewayState>) -> Json<HealthDto> {
+    let ds_ok = st.router.has_ready_provider(ModelRole::Assist).await;
+    let muse_ok = st.router.has_ready_provider(ModelRole::Image).await;
+    Json(HealthDto {
+        ok: true,
+        service: "intel-gateway".into(),
+        postgres_connected: true,
+        clickhouse_enabled: st.ch.is_some(),
+        deepseek_configured: ds_ok,
+        muse2api_configured: muse_ok,
+        freepublish_blocked: true,
+    })
+}
+
+pub async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
+}
+
+#[utoipa::path(get, path = "/api/v1/command/overview", responses((status = 200)))]
+pub async fn command_overview(State(st): State<GatewayState>) -> impl IntoResponse {
+    match st.pg.fetch_full_dashboard_overview(default_tenant_id()).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[utoipa::path(post, path = "/api/v1/runs", request_body = CreateRunDto, responses((status = 202)))]
+pub async fn start_run(State(st): State<GatewayState>, Json(body): Json<CreateRunDto>) -> impl IntoResponse {
+    let title = body.title.trim().to_string();
+    if title.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "选题标题不能为空" }))).into_response();
+    }
+    let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("连接 orchestrator gRPC 失败：{e}") }))).into_response(),
+    };
+    let resp = client
+        .start_workflow(StartWorkflowRequest {
+            tenant_id: default_tenant_id().to_string(),
+            topic_title: title.clone(),
+            query: body.query.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| title.clone()),
+            objective: body.objective.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| title.clone()),
+            max_sources: body.max_sources.unwrap_or(5),
+            budget: Some(ProtoBudget {
+                max_turns: 16,
+                max_tool_calls: 24,
+                max_total_tokens: 250_000,
+                max_cost_usd: 1.5,
+            }),
+            idempotency_key: Uuid::now_v7().to_string(),
+            traceparent: obs_telemetry::new_traceparent(),
+        })
+        .await;
+    match resp {
+        Ok(r) => {
+            let inner = r.into_inner();
+            (StatusCode::ACCEPTED, Json(serde_json::json!({
+                "run_id": inner.run_id,
+                "topic_id": inner.topic_id,
+                "status": inner.status
+            }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+    }
+}
+
+#[utoipa::path(get, path = "/api/v1/runs/{run_id}", responses((status = 200)))]
+pub async fn get_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
+    let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    match client
+        .get_workflow(GetWorkflowRequest {
+            tenant_id: default_tenant_id().to_string(),
+            run_id: run_id.to_string(),
+        })
+        .await
+    {
+        Ok(r) => {
+            let parsed: serde_json::Value = serde_json::from_str(&r.into_inner().run_json).unwrap_or_default();
+            (StatusCode::OK, Json(parsed)).into_response()
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+    }
+}
+
+#[utoipa::path(get, path = "/api/v1/runs/{run_id}/trace", responses((status = 200)))]
+pub async fn get_run_trace(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
+    let mut trace = match st.pg.fetch_run_trace(default_tenant_id(), run_id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let nats_url = format!("{}/jsz?streams=true&consumers=true", st.nats_monitor_url.trim_end_matches('/'));
+    let nats_info = match st.http.get(&nats_url).timeout(Duration::from_millis(1500)).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+            Ok(raw) => {
+                let mut streams = Vec::new();
+                if let Some(arr) = raw.pointer("/account_details/0/stream_detail").and_then(|v| v.as_array()) {
+                    for s in arr {
+                        let consumers: Vec<serde_json::Value> = s
+                            .get("consumer_detail")
+                            .and_then(|v| v.as_array())
+                            .map(|cs| {
+                                cs.iter()
+                                    .map(|c| serde_json::json!({
+                                        "name": c["name"],
+                                        "delivered": c.pointer("/delivered/stream_seq"),
+                                        "ack_floor": c.pointer("/ack_floor/stream_seq"),
+                                        "num_ack_pending": c["num_ack_pending"],
+                                        "num_redelivered": c["num_redelivered"],
+                                        "num_pending": c["num_pending"],
+                                    }))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        streams.push(serde_json::json!({
+                            "name": s["name"],
+                            "messages": s.pointer("/state/messages"),
+                            "bytes": s.pointer("/state/bytes"),
+                            "consumers": consumers,
+                        }));
+                    }
+                }
+                serde_json::json!({
+                    "available": true,
+                    "streams": streams,
+                    "total_messages": raw["messages"],
+                    "total_bytes": raw["bytes"],
+                })
+            }
+            Err(e) => serde_json::json!({ "available": false, "error": e.to_string() }),
+        },
+        Ok(resp) => serde_json::json!({ "available": false, "error": format!("HTTP {}", resp.status()) }),
+        Err(e) => serde_json::json!({ "available": false, "error": e.to_string() }),
+    };
+
+    if let Some(obj) = trace.as_object_mut() {
+        let mut total_masked = 0usize;
+        let mut cats = std::collections::BTreeSet::new();
+        if let Some(arr) = obj.get_mut("outbox_events").and_then(|v| v.as_array_mut()) {
+            for item in arr.iter_mut() {
+                if let Some(payload) = item.get_mut("payload") {
+                    let s = redaction::redact_json_value(payload);
+                    total_masked += s.masked_count;
+                    cats.extend(s.categories);
+                }
+            }
+        }
+        if let Some(arr) = obj.get_mut("audits").and_then(|v| v.as_array_mut()) {
+            for item in arr.iter_mut() {
+                if let Some(payload) = item.get_mut("payload") {
+                    let s = redaction::redact_json_value(payload);
+                    total_masked += s.masked_count;
+                    cats.extend(s.categories);
+                }
+            }
+        }
+        obj.insert(
+            "redaction_summary".into(),
+            serde_json::json!({
+                "masked_count": total_masked,
+                "categories": cats.into_iter().collect::<Vec<_>>(),
+                "mode": "server_side_regex_and_key_filter",
+            }),
+        );
+        obj.insert("nats".into(), nats_info);
+        let ds_ok = st.router.has_ready_provider(ModelRole::Assist).await;
+        let muse_ok = st.router.has_ready_provider(ModelRole::Image).await;
+        obj.insert(
+            "gateway".into(),
+            serde_json::json!({
+                "service": "intel-gateway",
+                "postgres_connected": true,
+                "clickhouse_enabled": st.ch.is_some(),
+                "deepseek_configured": ds_ok,
+                "muse2api_configured": muse_ok,
+                "freepublish_blocked": true,
+                "orchestrator_grpc_url": st.orchestrator_grpc_url,
+            }),
+        );
+    }
+    (StatusCode::OK, Json(trace)).into_response()
+}
+
+#[utoipa::path(post, path = "/api/v1/runs/{run_id}/fork", request_body = ForkDto, responses((status = 202)))]
+pub async fn fork_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>, Json(body): Json<ForkDto>) -> impl IntoResponse {
+    let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    match client
+        .fork_from_bundle(ForkFromBundleRequest {
+            tenant_id: default_tenant_id().to_string(),
+            source_run_id: run_id.to_string(),
+            editorial_feedback: body.editorial_feedback,
+        })
+        .await
+    {
+        Ok(r) => {
+            let i = r.into_inner();
+            (StatusCode::ACCEPTED, Json(serde_json::json!({
+                "run_id": i.run_id,
+                "topic_id": i.topic_id,
+                "status": i.status
+            }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+    }
+}
+
+#[utoipa::path(put, path = "/api/v1/runs/{run_id}/article", request_body = UpdateArticleDto, responses((status = 200)))]
+pub async fn update_article(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    Json(body): Json<UpdateArticleDto>,
+) -> impl IntoResponse {
+    let clean_md = body.markdown.trim().to_string();
+    if clean_md.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "正文不能为空" }))).into_response();
+    }
+    let mut run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let title = body
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            clean_md
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim_start_matches('#').trim().to_string())
+        })
+        .unwrap_or_else(|| "未命名文章".into());
+
+    let (valid_citations, invalid_citations, citation_coverage) = if let Some(bundle) = &run.evidence_bundle {
+        let audit = audit_article_citations(&clean_md, bundle);
+        (audit.valid_refs, audit.invalid_refs, audit.coverage)
+    } else {
+        (Vec::new(), Vec::new(), 1.0)
+    };
+    let article_id = run.article.as_ref().map(|a| a.id).unwrap_or_else(Uuid::now_v7);
+    let new_hash = sha256_hex(clean_md.as_bytes());
+    run.article = Some(ArticleDraft {
+        id: article_id,
+        run_id: run.id,
+        topic_id: run.topic_id,
+        title,
+        markdown: clean_md,
+        article_sha256: new_hash.clone(),
+        valid_citations,
+        invalid_citations,
+        citation_coverage,
+        created_at: Utc::now(),
+    });
+    run.status = "awaiting_human_approval".into();
+    run.updated_at = Utc::now();
+
+    if let Err(e) = st.pg.upsert_run(&run).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            "editor_assistant",
+            "article_edited_rehash",
+            article_id,
+            serde_json::json!({ "article_sha256": new_hash }),
+        )
+        .await;
+    (StatusCode::OK, Json(run)).into_response()
+}
+
+#[utoipa::path(post, path = "/api/v1/runs/{run_id}/approval", request_body = ApprovalDto, responses((status = 200)))]
+pub async fn decide_approval(State(st): State<GatewayState>, Path(run_id): Path<Uuid>, Json(body): Json<ApprovalDto>) -> impl IntoResponse {
+    let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    match client
+        .submit_human_approval(HumanApprovalRequest {
+            tenant_id: default_tenant_id().to_string(),
+            run_id: run_id.to_string(),
+            approver_user_id: body.approver_user_id,
+            approved: body.approved,
+            comment: body.comment.unwrap_or_default(),
+        })
+        .await
+    {
+        Ok(r) => {
+            let i = r.into_inner();
+            (StatusCode::OK, Json(serde_json::json!({
+                "run_status": i.run_status,
+                "draft_id": i.draft_id,
+                "publish_mode": i.publish_mode,
+                "audit_entry_hash": i.audit_entry_hash,
+            }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+    }
+}
+
+/// Real gRPC-to-SSE bridge streaming AG-UI 1.0 frames from `intel-orchestrator`.
+pub async fn stream_run_events(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let last_event_seq: u64 = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut client = OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone())
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let grpc_stream = client
+        .stream_run_events(StreamRunEventsRequest {
+            tenant_id: default_tenant_id().to_string(),
+            run_id: run_id.to_string(),
+            last_event_seq,
+        })
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .into_inner();
+
+    let sse = grpc_stream.filter_map(|item| match item {
+        Ok(frame) => {
+            let data = serde_json::json!({
+                "seq": frame.seq,
+                "run_id": frame.run_id,
+                "event_type": frame.event_type,
+                "node_id": frame.node_id,
+                "message": frame.message,
+                "payload": serde_json::from_str::<serde_json::Value>(&frame.payload_json).unwrap_or_default(),
+                "emitted_at_ms": frame.emitted_at_ms,
+            })
+            .to_string();
+            Some(Ok(Event::default().id(frame.seq.to_string()).event(frame.event_type).data(data)))
+        }
+        Err(_) => None,
+    });
+    Ok(Sse::new(sse).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}

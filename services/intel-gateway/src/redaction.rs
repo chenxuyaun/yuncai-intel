@@ -112,3 +112,24 @@ fn redact_inner(val: &mut Value, count: &mut usize, cats: &mut BTreeSet<String>)
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_sensitive_fields_keys_and_metadata_ips() {
+        let mut payload = serde_json::json!({
+            "api_key": "must-be-masked",
+            "nested": {
+                "note": "Authorization sk-1234567890abcdefghijklmnop and http://169.254.169.254/latest/meta-data"
+            }
+        });
+        let summary = redact_json_value(&mut payload);
+        assert!(summary.masked_count >= 2);
+        assert_eq!(payload["api_key"], "[REDACTED:FIELD]");
+        let note = payload["nested"]["note"].as_str().unwrap();
+        assert!(!note.contains("sk-1234567890"));
+        assert!(!note.contains("169.254.169.254"));
+    }
+}

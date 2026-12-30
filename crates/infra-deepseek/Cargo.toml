@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 domain-core.workspace = true
-futures-util.workspace = true
 infra-ssrf.workspace = true
 ports.workspace = true
 reqwest.workspace = true

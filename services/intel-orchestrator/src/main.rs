@@ -902,5 +902,7 @@ mod tests {
         let r2 = parse_verify_report(plain).expect("parse plain json");
         assert_eq!(r2.verdict, "pass");
         assert!(r2.issues.is_empty());
+
+        assert!(parse_verify_report("not valid json").is_err());
     }
 }
