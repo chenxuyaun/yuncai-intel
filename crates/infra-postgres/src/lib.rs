@@ -322,6 +322,34 @@ impl PostgresStore {
             .collect())
     }
 
+    /// Marks in-flight runs orphaned by a process restart as `interrupted` so they never stay
+    /// stuck in active states forever. Assumes a single `intel-orchestrator` replica; multi-replica
+    /// deployments should replace this with an owner lease/heartbeat column.
+    pub async fn mark_stale_active_runs_interrupted(&self, reason: &str) -> Result<Vec<Uuid>, PortError> {
+        let rows = sqlx::query(
+            "UPDATE workflow_runs
+             SET status = 'interrupted', error = $1, updated_at = now()
+             WHERE status IN ('planned', 'collecting', 'decomposing', 'freezing', 'drafting')
+             RETURNING id",
+        )
+        .bind(reason)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| PortError::Storage(format!("恢复扫描更新 workflow_runs 失败：{e}")))?;
+        Ok(rows.into_iter().map(|r| r.get("id")).collect())
+    }
+
+    /// Returns `(title, query)` for a topic so interrupted/failed runs without a frozen bundle
+    /// can be cleanly restarted via `start_workflow`.
+    pub async fn get_topic_by_id(&self, topic_id: Uuid) -> Result<Option<(String, String)>, PortError> {
+        let row = sqlx::query("SELECT title, query FROM topics WHERE id = $1")
+            .bind(topic_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| PortError::Storage(format!("读取 topics 失败：{e}")))?;
+        Ok(row.map(|r| (r.get("title"), r.get("query"))))
+    }
+
     pub async fn fetch_full_dashboard_overview(&self, tenant_id: Uuid) -> Result<serde_json::Value, PortError> {
         let counts = self.fetch_dashboard_counts(tenant_id).await?;
 

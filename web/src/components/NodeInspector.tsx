@@ -52,6 +52,7 @@ interface Props {
   onJumpCrates: (crateName: string) => void;
   onApprove: (approved: boolean) => void;
   onFork: (note: string) => void;
+  onRetry?: (runId: string) => void;
   onSaveArticle: (markdown: string) => Promise<void>;
   onRevise?: (extraNote?: string) => Promise<{
     previous_sha256: string;
@@ -79,6 +80,7 @@ export function NodeInspector({
   onJumpCrates,
   onApprove,
   onFork,
+  onRetry,
   onSaveArticle,
   onRevise,
   onRefresh,
@@ -393,6 +395,23 @@ export function NodeInspector({
 
             {node.id === 'orchestrator' && trace && (
               <section className="insp-section">
+                {(trace.run.status === 'interrupted' || trace.run.status === 'failed') && onRetry && (
+                  <div className="insp-dual-hash" style={{ marginBottom: 8 }}>
+                    <div className="insp-why-head" style={{ color: '#B91C1C' }}>
+                      <AlertTriangle size={14} />
+                      <strong>{trace.run.status === 'interrupted' ? '任务因服务重启已中断' : '任务执行失败'}</strong>
+                    </div>
+                    {trace.run.error && <p className="insp-p-sm">{trace.run.error}</p>}
+                    <button
+                      type="button"
+                      className="btn-blue"
+                      disabled={busy}
+                      onClick={() => onRetry(trace.run.id)}
+                    >
+                      {trace.run.evidence_bundle ? '从冻结证据包一键重试' : '按原选题一键重试'}
+                    </button>
+                  </div>
+                )}
                 <h3>四维硬预算（4D Budget）</h3>
                 <p className="insp-p-sm">{trace.run.objective}</p>
                 <div className="insp-budget-list tabular">

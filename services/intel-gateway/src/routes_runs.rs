@@ -670,6 +670,116 @@ pub async fn fork_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>, 
     }
 }
 
+/// Retries an `interrupted` or `failed` run honestly without mutating audit history:
+/// - if a frozen evidence bundle exists, resumes at drafting via `fork_from_bundle` (zero re-collection cost);
+/// - otherwise restarts collection via `start_workflow` using the original topic title/query/budget.
+pub async fn retry_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
+    let run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    if !matches!(run.status.as_str(), "interrupted" | "failed") {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("仅支持重试已中断（interrupted）或失败（failed）的任务，当前状态：{}", run.status)
+            })),
+        )
+            .into_response();
+    }
+
+    let mut client = match OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("连接 orchestrator gRPC 失败：{e}") }))).into_response(),
+    };
+
+    if run.evidence_bundle.is_some() {
+        match client
+            .fork_from_bundle(ForkFromBundleRequest {
+                tenant_id: run.tenant_id.to_string(),
+                source_run_id: run.id.to_string(),
+                editorial_feedback: "断点恢复重试（复用已冻结证据包）".into(),
+            })
+            .await
+        {
+            Ok(r) => {
+                let i = r.into_inner();
+                let _ = st
+                    .pg
+                    .append_audit_chain(
+                        run.tenant_id,
+                        "intel-gateway",
+                        "run_retry_triggered",
+                        run.id,
+                        serde_json::json!({ "new_run_id": i.run_id, "mode": "resumed_from_bundle" }),
+                    )
+                    .await;
+                (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({
+                        "run_id": i.run_id,
+                        "topic_id": i.topic_id,
+                        "status": i.status,
+                        "mode": "resumed_from_bundle"
+                    })),
+                )
+                    .into_response()
+            }
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+        }
+    } else {
+        let (title, query) = match st.pg.get_topic_by_id(run.topic_id).await {
+            Ok(Some(t)) => t,
+            Ok(None) => (run.objective.clone(), run.objective.clone()),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        };
+        match client
+            .start_workflow(StartWorkflowRequest {
+                tenant_id: run.tenant_id.to_string(),
+                topic_title: title,
+                query,
+                objective: run.objective.clone(),
+                max_sources: 5,
+                budget: Some(ProtoBudget {
+                    max_turns: run.budget.max_turns,
+                    max_tool_calls: run.budget.max_tool_calls,
+                    max_total_tokens: run.budget.max_total_tokens,
+                    max_cost_usd: run.budget.max_cost_usd,
+                }),
+                idempotency_key: Uuid::now_v7().to_string(),
+                traceparent: obs_telemetry::new_traceparent(),
+            })
+            .await
+        {
+            Ok(r) => {
+                let i = r.into_inner();
+                let _ = st
+                    .pg
+                    .append_audit_chain(
+                        run.tenant_id,
+                        "intel-gateway",
+                        "run_retry_triggered",
+                        run.id,
+                        serde_json::json!({ "new_run_id": i.run_id, "mode": "restarted_collection" }),
+                    )
+                    .await;
+                (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({
+                        "run_id": i.run_id,
+                        "topic_id": i.topic_id,
+                        "status": i.status,
+                        "mode": "restarted_collection"
+                    })),
+                )
+                    .into_response()
+            }
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.message() }))).into_response(),
+        }
+    }
+}
+
 #[utoipa::path(put, path = "/api/v1/runs/{run_id}/article", request_body = UpdateArticleDto, responses((status = 200)))]
 pub async fn update_article(
     State(st): State<GatewayState>,

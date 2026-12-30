@@ -391,7 +391,7 @@ export default function App() {
     const forkSkip = isForkRun && trace.checkpoints.every((cp) => cp.node_name !== 'collect');
 
     out.gateway = health?.ok ? 'done' : 'error';
-    out.orchestrator = st === 'failed' ? 'error' : st === 'planned' ? 'active' : 'done';
+    out.orchestrator = st === 'failed' || st === 'interrupted' ? 'error' : st === 'planned' ? 'active' : 'done';
     out.ingestor = forkSkip ? 'skipped' : c.snapshots > 0 ? 'done' : st === 'collecting' ? 'active' : 'idle';
     out.seaweedfs = forkSkip ? 'skipped' : c.snapshots > 0 ? 'done' : st === 'collecting' ? 'active' : 'idle';
     out.outbox = forkSkip ? 'skipped' : c.outbox_total > 0 ? (c.outbox_published >= c.outbox_total ? 'done' : 'wait') : 'idle';
@@ -653,6 +653,31 @@ export default function App() {
     }
   };
 
+  const handleRetryRun = async (runId?: string) => {
+    const targetId = runId || activeRunId;
+    if (!targetId || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(targetId)}/retry`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setActiveRunId(data.run_id);
+      setNotice(
+        data.mode === 'resumed_from_bundle'
+          ? '已从冻结证据包断点恢复重试（零采集成本）'
+          : '已按原选题重新发起分布式采集与分析'
+      );
+      await fetchOverview();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '重试失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveArticle = async (markdown: string) => {
     if (!activeRunId || busy) return;
     setBusy(true);
@@ -885,6 +910,24 @@ export default function App() {
         </div>
       </div>
 
+      {trace && (trace.run.status === 'interrupted' || trace.run.status === 'failed') && (
+        <div className="retry-strip">
+          <span className="retry-strip-msg">
+            <strong>{trace.run.status === 'interrupted' ? '任务已中断' : '任务执行失败'}</strong>
+            {trace.run.error ? ` · ${trace.run.error}` : ''}
+          </span>
+          <button
+            type="button"
+            className="btn-blue"
+            style={{ height: 28, fontSize: 12, padding: '0 12px' }}
+            disabled={busy}
+            onClick={() => void handleRetryRun(trace.run.id)}
+          >
+            {busy ? '重试中…' : trace.run.evidence_bundle ? '从证据包一键重试' : '一键重新发起'}
+          </button>
+        </div>
+      )}
+
       {error && <div className="toast error">{error}</div>}
       {notice && <div className="toast ok">{notice}</div>}
 
@@ -1009,6 +1052,7 @@ export default function App() {
             }}
             onApprove={(ok) => void handleApprove(ok)}
             onFork={(note) => void handleFork(note)}
+            onRetry={(rid) => void handleRetryRun(rid)}
             onSaveArticle={handleSaveArticle}
             onRevise={handleReviseArticle}
             onRefresh={async () => {
