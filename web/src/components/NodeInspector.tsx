@@ -113,6 +113,15 @@ export function NodeInspector({
   const [illuBusy, setIlluBusy] = useState(false);
   const [illuUrl, setIlluUrl] = useState<string | null>(null);
   const [illuMsg, setIlluMsg] = useState<string | null>(null);
+  const [illuPrompt, setIlluPrompt] = useState('');
+  const [illuSection, setIlluSection] = useState<string>('end');
+  const articleSections = useMemo(() => {
+    const md = trace?.run.article?.markdown ?? '';
+    return md
+      .split('\n')
+      .filter((l) => l.startsWith('## '))
+      .map((l) => l.slice(3).trim());
+  }, [trace?.run.article?.markdown]);
   const [reviseNote, setReviseNote] = useState('');
   const [reviseBusy, setReviseBusy] = useState(false);
   const [reviseResult, setReviseResult] = useState<{
@@ -705,16 +714,25 @@ export function NodeInspector({
                             if (!trace?.run.id) return;
                             setIlluBusy(true);
                             setIlluMsg(null);
+                            const secIdx = illuSection === 'end' ? undefined : Number(illuSection);
+                            const secLabel = secIdx !== undefined ? articleSections[secIdx] : undefined;
                             try {
                               const res = await fetch(`/api/v1/runs/${encodeURIComponent(trace.run.id)}/illustrations`, {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ append_to_article: true, size: '1024x576' }),
+                                body: JSON.stringify({
+                                  append_to_article: true,
+                                  size: '1024x576',
+                                  prompt: illuPrompt.trim() || (secLabel ? `极简扁平概念配图，无任何文字与水印，主题「${secLabel}」，白底蓝青线条，技术专栏质感` : undefined),
+                                  alt: secLabel || '正文配图',
+                                  insert_after_section: secIdx,
+                                }),
                               });
                               const d = await res.json();
                               if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
                               setIlluUrl(`${d.preview_url}?t=${Date.now()}`);
-                              setIlluMsg(`已插入正文末尾（${d.bytes} B · ${d.content_type}），推微信草稿时自动转存 CDN`);
+                              setIlluMsg(`已插入${secLabel ? `「${secLabel}」之后` : '正文末尾'}（${d.bytes} B · ${d.content_type}），推微信草稿自动转存 CDN`);
+                              setIlluPrompt('');
                               if (onRefresh) await onRefresh();
                             } catch (e) {
                               setIlluMsg(e instanceof Error ? e.message : '插图生成失败');
@@ -725,6 +743,29 @@ export function NodeInspector({
                         >
                           {illuBusy ? '生成中…' : '生成正文插图'}
                         </button>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '140px 1fr', gap: 6 }}>
+                        <select
+                          className="insp-input"
+                          style={{ height: 30, fontSize: 11.5 }}
+                          aria-label="插图插入位置"
+                          value={illuSection}
+                          onChange={(e) => setIlluSection(e.target.value)}
+                        >
+                          <option value="end">插到文末</option>
+                          {articleSections.map((title, idx) => (
+                            <option key={`${idx}-${title}`} value={String(idx)}>
+                              第 {idx + 1} 节后：{title.slice(0, 14)}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          className="insp-input"
+                          style={{ height: 30, fontSize: 11.5 }}
+                          placeholder="可选：自定义插图画面（留空按所选小节生成）"
+                          value={illuPrompt}
+                          onChange={(e) => setIlluPrompt(e.target.value)}
+                        />
                       </div>
                       {coverMsg && <span className="insp-muted">{coverMsg}</span>}
                       {coverUrl && (

@@ -120,4 +120,5 @@ pub struct IllustrationDto {
     pub alt: Option<String>,
     pub size: Option<String>,
     pub append_to_article: Option<bool>,
+    pub insert_after_section: Option<usize>,
 }

@@ -642,6 +642,55 @@ mod tests {
 
         assert!(parse_verify_report("not valid json").is_err());
     }
+
+    #[test]
+    fn inserts_markdown_image_after_chosen_h2_section() {
+        let md = "# 标题\n\n导语\n\n## 第一节\n内容一\n\n## 第二节\n内容二\n\n## 第三节\n内容三";
+        let out = insert_markdown_image_after_section(md, Some(0), "![图1](http://x/1)");
+        let idx_img = out.find("![图1]").unwrap();
+        let idx_s2 = out.find("## 第二节").unwrap();
+        assert!(out.find("内容一").unwrap() < idx_img && idx_img < idx_s2);
+
+        let end_out = insert_markdown_image_after_section(md, None, "![图末](http://x/2)");
+        assert!(end_out.trim_end().ends_with("![图末](http://x/2)"));
+
+        let last_sec = insert_markdown_image_after_section(md, Some(2), "![图3](http://x/3)");
+        assert!(last_sec.trim_end().ends_with("![图3](http://x/3)"));
+    }
+}
+
+/// Inserts a Markdown image block right after the 0-based `## ` heading section
+/// (just before the next `## ` heading), or appends at the end when `section_idx` is `None`.
+pub fn insert_markdown_image_after_section(
+    markdown: &str,
+    section_idx: Option<usize>,
+    md_img: &str,
+) -> String {
+    let img_block = md_img.trim();
+    let Some(target) = section_idx else {
+        return format!("{}\n\n{img_block}\n", markdown.trim_end());
+    };
+    let h2_lines: Vec<usize> = markdown
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("## "))
+        .map(|(i, _)| i)
+        .collect();
+    if target >= h2_lines.len() {
+        return format!("{}\n\n{img_block}\n", markdown.trim_end());
+    }
+    let lines: Vec<&str> = markdown.lines().collect();
+    let insert_before = h2_lines.get(target + 1).copied().unwrap_or(lines.len());
+    let mut before = lines[..insert_before].to_vec();
+    while before.last().is_some_and(|l| l.trim().is_empty()) {
+        before.pop();
+    }
+    let after = &lines[insert_before..];
+    if after.is_empty() {
+        format!("{}\n\n{img_block}\n", before.join("\n"))
+    } else {
+        format!("{}\n\n{img_block}\n\n{}", before.join("\n"), after.join("\n"))
+    }
 }
 
 pub const REVIEWER_PREFIX: &str = r#"你是严谨的事实核验与去 AI 味审校编辑。只输出合法 JSON 对象，不要附加解释文字：

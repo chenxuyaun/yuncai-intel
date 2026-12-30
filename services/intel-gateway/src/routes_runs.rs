@@ -17,7 +17,10 @@ use contracts_proto::intel::v1::{
     ForkFromBundleRequest, GetWorkflowRequest, HumanApprovalRequest, StartWorkflowRequest,
     StreamRunEventsRequest,
 };
-use domain_core::{audit_article_citations, parse_verify_report, AgentCheckpoint, ArticleDraft, REVIEWER_PREFIX};
+use domain_core::{
+    audit_article_citations, insert_markdown_image_after_section, parse_verify_report,
+    AgentCheckpoint, ArticleDraft, REVIEWER_PREFIX,
+};
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
 use shared_kernel::{default_tenant_id, sha256_hex};
 use std::convert::Infallible;
@@ -331,8 +334,12 @@ pub async fn generate_illustration(
     if body.append_to_article.unwrap_or(true)
         && let Some(article) = run.article.as_mut()
     {
-        let md_img = format!("\n\n![{alt}]({local_url})\n");
-        article.markdown.push_str(&md_img);
+        let md_img = format!("![{alt}]({local_url})");
+        article.markdown = insert_markdown_image_after_section(
+            &article.markdown,
+            body.insert_after_section,
+            &md_img,
+        );
         article.article_sha256 = sha256_hex(article.markdown.as_bytes());
         article.created_at = Utc::now();
         new_sha256 = Some(article.article_sha256.clone());
@@ -357,6 +364,7 @@ pub async fn generate_illustration(
                 "content_type": detected_ct,
                 "bytes": img.bytes.len(),
                 "appended_to_article": appended,
+                "insert_after_section": body.insert_after_section,
                 "provider_id": img.provider_id,
                 "model": img.model,
             }),
