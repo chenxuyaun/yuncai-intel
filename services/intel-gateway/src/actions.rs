@@ -22,7 +22,7 @@ pub fn is_forbidden_tool(name: &str) -> bool {
 }
 
 pub fn safe_tool_catalog_json() -> serde_json::Value {
-    serde_json::json!([
+    let mut base = serde_json::json!([
         {
             "name": "intel_command_overview",
             "description": "读取 PG18 实时态势、任务列表、实体指标与审计链（只读）",
@@ -128,7 +128,11 @@ pub fn safe_tool_catalog_json() -> serde_json::Value {
                 }
             }
         }
-    ])
+    ]);
+    if let Some(arr) = base.as_array_mut() {
+        arr.extend(crate::actions_ext::ext_tool_catalog_json());
+    }
+    base
 }
 
 fn detect_image_ct(bytes: &[u8]) -> &'static str {
@@ -752,7 +756,10 @@ pub async fn execute_safe_tool(
                 "summary": format!("已重试任务，新 run_id：{new_id}")
             }))
         }
-        other => Err(format!("未注册的 MCP 工具：{other}")),
+        other => match crate::actions_ext::execute_ext_tool(st, actor, other, args, default_run_id).await {
+            Some(res) => res,
+            None => Err(format!("未注册的 MCP 工具：{other}")),
+        },
     }
 }
 

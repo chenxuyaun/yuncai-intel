@@ -30,6 +30,17 @@ const PLANNER_PREFIX: &str = r#"你是云说情报系统的动作路由器。判
    - intel_generate_cover: { "prompt": "可选描述", "size": "1280x544" }
    - intel_generate_illustration: { "prompt": "可选描述", "alt": "配图", "insert_after_section": 0 } （0=第1个##小节，1=第2个##小节，不传=末尾）
    - intel_retry_run: {}
+   - intel_get_run_trace: { "run_id": "可选" }
+   - intel_preview_snapshot: { "snapshot_id": "UUID" }
+   - intel_update_article: { "title": "可选", "markdown": "完整正文" }
+   - intel_derive_platform: { "platform": "xiaohongshu|x_thread", "tone": "可选" }
+   - intel_reject_draft: { "comment": "驳回原因" }
+   - intel_get_policy: {}
+   - intel_update_policy: { "patch": { "author_name": "...", "auto_revise_max_rounds": 2, "auto_generate_cover": true, "writer_prompt": "..." } }
+   - intel_reset_policy: {}
+   - intel_get_models: {}
+   - intel_update_role_bindings: { "role_bindings": { "draft": [{ "provider_id": "...", "model_id": "..." }] } }
+   - intel_update_model_config: { "provider_id": "...", "timeout_secs": 180, "qps_limit": 4.5, "model_id": "可选", "input_usd_per_1m": 0.27, "output_usd_per_1m": 1.1 }
 3. 严禁调用任何审批签发、推送微信草稿箱或群发接口——这类请求必须返回 { "actions": [] }，由后续回复告知用户亲手点击按钮完成。"#;
 
 fn parse_planned_actions(raw: &str) -> Vec<(String, serde_json::Value)> {
