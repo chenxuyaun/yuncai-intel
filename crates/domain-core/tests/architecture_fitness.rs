@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn domain_core_has_zero_io_dependencies() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let content = fs::read_to_string(&manifest_path).expect("read domain-core Cargo.toml");
@@ -42,6 +43,7 @@ fn domain_core_has_zero_io_dependencies() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn wechat_adapter_physically_lacks_freepublish_endpoint() {
     let wechat_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../infra-wechat/src/lib.rs");
     let content = fs::read_to_string(&wechat_src).expect("read infra-wechat/src/lib.rs");

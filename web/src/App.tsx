@@ -561,7 +561,7 @@ export default function App() {
       };
     });
 
-    // Zero-cost fork bypass edge
+    // Zero-cost fork bypass edge (routes cleanly in swimlane gap)
     if (isForkRun) {
       list.push({
         id: 'fork-bypass',
@@ -570,11 +570,12 @@ export default function App() {
         sourceHandle: 'bottom',
         targetHandle: 'top',
         type: 'smoothstep',
+        zIndex: 12,
         animated: animatePulse,
-        label: 'REUSED bundle_sha256 (0 采集)',
-        labelStyle: { fill: '#16A34A', fontSize: 10, fontWeight: 700, fontFamily: 'JetBrains Mono, monospace' },
-        labelBgStyle: { fill: '#F0FDF4', stroke: '#86EFAC' },
-        labelBgPadding: [6, 3] as [number, number],
+        label: 'REUSED · 0 采集',
+        labelStyle: { fill: '#15803D', fontSize: 10, fontWeight: 700, fontFamily: 'JetBrains Mono, monospace' },
+        labelBgStyle: { fill: '#F0FDF4', fillOpacity: 0.98, stroke: '#86EFAC', strokeWidth: 1 },
+        labelBgPadding: [7, 3] as [number, number],
         labelBgBorderRadius: 6,
         markerEnd: { type: MarkerType.ArrowClosed, color: '#16A34A', width: 16, height: 16 },
         style: { stroke: '#16A34A', strokeWidth: 2.2 },

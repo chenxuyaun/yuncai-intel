@@ -380,11 +380,11 @@ pub fn compute_simhash64(text: &str) -> u64 {
                 h = h.wrapping_mul(0x100000001b3);
             }
         }
-        for bit in 0..64 {
+        for (bit, weight) in weights.iter_mut().enumerate() {
             if (h >> bit) & 1 == 1 {
-                weights[bit] += 1;
+                *weight += 1;
             } else {
-                weights[bit] -= 1;
+                *weight -= 1;
             }
         }
     }
