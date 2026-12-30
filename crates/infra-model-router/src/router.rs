@@ -5,6 +5,7 @@ use crate::catalog::{
     ProviderSpec, RoleTarget,
 };
 use crate::openai_compat::OpenAiCompatEndpoint;
+use crate::policy::{load_policy_from_disk, resolve_policy_path, RuntimePolicy};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use infra_nats::{NatsBus, SUBJECT_MODELS_CONFIG_UPDATED};
@@ -94,12 +95,14 @@ impl ProviderEndpoint {
 
 struct RegistrySnapshot {
     catalog: ModelCatalogV2,
+    policy: RuntimePolicy,
     endpoints: HashMap<String, Arc<ProviderEndpoint>>,
     last_mtime: Option<SystemTime>,
+    last_policy_mtime: Option<SystemTime>,
 }
 
 impl RegistrySnapshot {
-    fn build(root: &Path, catalog: ModelCatalogV2) -> Self {
+    fn build(root: &Path, catalog: ModelCatalogV2, policy: RuntimePolicy) -> Self {
         let env_path = resolve_env_path(root);
         let mut endpoints = HashMap::new();
         for p in &catalog.providers {
@@ -124,10 +127,13 @@ impl RegistrySnapshot {
             }
         }
         let last_mtime = file_mtime(&resolve_providers_path(root));
+        let last_policy_mtime = file_mtime(&resolve_policy_path(root));
         Self {
             catalog,
+            policy,
             endpoints,
             last_mtime,
+            last_policy_mtime,
         }
     }
 
@@ -180,7 +186,8 @@ pub struct ModelRouter {
 impl ModelRouter {
     pub fn from_root(root: PathBuf) -> Self {
         let catalog = load_catalog_from_disk(&root);
-        let snap = RegistrySnapshot::build(&root, catalog);
+        let policy = load_policy_from_disk(&root);
+        let snap = RegistrySnapshot::build(&root, catalog, policy);
         Self {
             root,
             state: Arc::new(RwLock::new(snap)),
@@ -192,15 +199,50 @@ impl ModelRouter {
         Self::from_root(crate::catalog::resolve_workspace_root())
     }
 
-    /// Atomically reloads `.secrets/providers.json` + `.env`.
+    /// Atomically reloads `.secrets/providers.json`, `.secrets/runtime_policy.json`, and `.env`.
     /// On failure, leaves the previous live snapshot untouched.
     pub async fn reload_from_disk(&self) -> u64 {
         let catalog = load_catalog_from_disk(&self.root);
+        let policy = load_policy_from_disk(&self.root);
         let version = catalog.config_version;
-        let next = RegistrySnapshot::build(&self.root, catalog);
+        let policy_version = policy.policy_version;
+        let next = RegistrySnapshot::build(&self.root, catalog, policy);
         *self.state.write().await = next;
-        tracing::info!(config_version = version, "model router reloaded catalog snapshot");
+        tracing::info!(config_version = version, policy_version, "model router reloaded catalog & policy snapshot");
         version
+    }
+
+    pub async fn policy(&self) -> RuntimePolicy {
+        self.state.read().await.policy.clone()
+    }
+
+    /// Resolves the configured search/fetch provider by explicit ID (or policy default),
+    /// falling back to `provider_key == "deepseek"` for backward compatibility.
+    pub async fn active_search_provider_spec(&self, preferred_id: Option<&str>) -> Option<(ProviderSpec, String)> {
+        let guard = self.state.read().await;
+        let env_path = resolve_env_path(&self.root);
+        let target_id = preferred_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| guard.policy.search_provider_id.as_deref());
+        let chosen = target_id
+            .and_then(|id| {
+                guard
+                    .catalog
+                    .providers
+                    .iter()
+                    .find(|p| p.enabled && p.id == id)
+            })
+            .or_else(|| {
+                guard
+                    .catalog
+                    .providers
+                    .iter()
+                    .find(|p| p.enabled && p.provider_key == "deepseek")
+            })?
+            .clone();
+        let key = resolve_env_secret(&env_path, &chosen.effective_env_key())?;
+        Some((chosen, key))
     }
 
     pub async fn config_version(&self) -> u64 {
@@ -236,7 +278,7 @@ impl ModelRouter {
                         let current = router_sub.config_version().await;
                         match serde_json::from_slice::<ConfigUpdatedEvent>(&msg.payload) {
                             Ok(ev) => {
-                                if ev.config_version > current || ev.action == "delete" {
+                                if ev.config_version > current || ev.action == "delete" || ev.action == "policy" {
                                     tracing::info!(
                                         incoming_version = ev.config_version,
                                         action = %ev.action,
@@ -266,8 +308,15 @@ impl ModelRouter {
                 tick.tick().await;
                 let path = resolve_providers_path(&router_poll.root);
                 let disk_mtime = file_mtime(&path);
-                let last = router_poll.state.read().await.last_mtime;
-                if disk_mtime != last && disk_mtime.is_some() {
+                let pol_path = resolve_policy_path(&router_poll.root);
+                let pol_mtime = file_mtime(&pol_path);
+                let (last, last_pol) = {
+                    let g = router_poll.state.read().await;
+                    (g.last_mtime, g.last_policy_mtime)
+                };
+                if (disk_mtime != last && disk_mtime.is_some())
+                    || (pol_mtime != last_pol && pol_mtime.is_some())
+                {
                     router_poll.reload_from_disk().await;
                 }
             }

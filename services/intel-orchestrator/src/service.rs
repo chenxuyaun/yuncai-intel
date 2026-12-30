@@ -143,9 +143,10 @@ impl OrchestratorService for OrchestratorSvc {
         };
         self.pg.upsert_run(&run).await.map_err(|e| Status::internal(e.to_string()))?;
 
+        let policy = self.router.policy().await;
         let handle = self.new_handle();
         let query = req.query.clone();
-        let max_sources = req.max_sources.clamp(1, 12);
+        let max_sources = req.max_sources.clamp(1, policy.max_sources_limit.clamp(1, 20));
         let traceparent = req.traceparent.clone();
         tokio::spawn(async move {
             let branch_id = Uuid::now_v7();
@@ -338,10 +339,11 @@ impl OrchestratorService for OrchestratorSvc {
             None
         };
 
+        let policy = self.router.policy().await;
         let receipt = wechat
             .push_wechat_draft_with_cover(
                 &article.title,
-                "云说",
+                &policy.author_name,
                 &article.markdown,
                 &article.article_sha256,
                 &token,

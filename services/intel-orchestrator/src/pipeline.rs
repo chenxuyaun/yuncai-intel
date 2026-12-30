@@ -4,7 +4,7 @@ use contracts_proto::intel::v1::{
 };
 use domain_core::{
     audit_article_citations, parse_verify_report, AgentCheckpoint, ArticleDraft,
-    FrozenEvidenceBundle, NumberedEvidence, SourceAuthorityTier, WorkflowRun, REVIEWER_PREFIX,
+    FrozenEvidenceBundle, NumberedEvidence, SourceAuthorityTier, WorkflowRun,
 };
 use infra_model_router::ModelRouter;
 use infra_nats::NatsBus;
@@ -17,11 +17,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use uuid::Uuid;
-
-pub(crate) const WRITER_PREFIX: &str = r#"你是云说情报首席专栏主笔。只能基于【冻结证据包】撰写完整高质量 Markdown 长文：
-1. 开篇有画面感与问题钩子，正文拆为 3–4 个 ## 小节（必要时含 Markdown 对比表），结尾克制有力。
-2. 凡引用事实、数据或观点必须在句尾标注对应 [E#] 编号。
-3. 严禁编造不在冻结证据包中的编号或统计数据；去除「此外」「值得注意的是」「综上所述」「由此可见」等 AI 模板过渡词。"#;
 
 pub(crate) struct OrchestratorHandle {
     pub(crate) pg: Arc<PostgresStore>,
@@ -336,14 +331,19 @@ pub(crate) async fn draft_and_audit(
         });
     };
 
+    let policy = h.router.policy().await;
     let llm_resp = h
         .router
         .complete_stream(
             LlmRequest {
                 role: ModelRole::Draft,
-                static_system_prefix: WRITER_PREFIX.into(),
+                static_system_prefix: policy.writer_prompt.clone(),
                 user_prompt: prompt,
-                temperature: if editorial_feedback.is_some() { 0.78 } else { 0.65 },
+                temperature: if editorial_feedback.is_some() {
+                    policy.fork_temperature
+                } else {
+                    policy.writer_temperature
+                },
                 json_mode: false,
                 prefer_pro: true,
             },
@@ -455,14 +455,15 @@ async fn run_verify_review(
             serde_json::json!({}),
         )
         .await;
+    let policy = h.router.policy().await;
     let review_prompt = format!("【冻结证据包】\n{evidence_text}\n\n【待审稿件】\n{}", article.markdown);
     match h
         .router
         .complete(LlmRequest {
             role: ModelRole::Verify,
-            static_system_prefix: REVIEWER_PREFIX.into(),
+            static_system_prefix: policy.reviewer_prompt,
             user_prompt: review_prompt,
-            temperature: 0.1,
+            temperature: policy.reviewer_temperature,
             json_mode: true,
             prefer_pro: true,
         })

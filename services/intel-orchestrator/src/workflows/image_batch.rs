@@ -5,13 +5,6 @@ use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmReque
 use std::time::Instant;
 use uuid::Uuid;
 
-const PROMPT_EXPAND_PREFIX: &str = r#"你是专业的商业与科技视觉导演。根据用户的画面主题，生成指定数量的中文生图提示词（互相有构图/景别变化）。
-严格只输出合法 JSON 对象，不要附加解释：
-{ "prompts": ["提示词1", "提示词2"] }
-要求：
-1. 每条提示词描述具体主体、光线、构图、材质与配色，结尾强调「无文字、无水印、高分辨率」。
-2. 禁止编造真实人名或品牌 Logo。"#;
-
 fn detect_image_content_type(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "image/jpeg"
@@ -47,6 +40,7 @@ pub(crate) async fn execute_image_batch(
     run: &mut WorkflowRun,
     branch_id: Uuid,
 ) -> Result<(), String> {
+    let policy = h.router.policy().await;
     let input: ImageBatchInput = run
         .input_json
         .clone()
@@ -58,7 +52,7 @@ pub(crate) async fn execute_image_batch(
             style_hint: None,
             expand_prompt: true,
         })
-        .normalized();
+        .normalized_with_max(policy.image_max_batch);
 
     if input.prompt.is_empty() {
         return Err("生图主题 prompt 不能为空".into());
@@ -103,9 +97,9 @@ pub(crate) async fn execute_image_batch(
             .router
             .complete(LlmRequest {
                 role: ModelRole::Assist,
-                static_system_prefix: PROMPT_EXPAND_PREFIX.into(),
+                static_system_prefix: policy.image_expand_prompt.clone(),
                 user_prompt,
-                temperature: 0.7,
+                temperature: policy.image_expand_temperature,
                 json_mode: true,
                 prefer_pro: false,
             })

@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let deepseek = Arc::new(tokio::sync::RwLock::new(
         router
-            .active_provider_spec("deepseek")
+            .active_search_provider_spec(None)
             .await
             .and_then(|(spec, key)| DeepSeekClient::from_parts(spec.base_url, key).ok().map(Arc::new))
             .or_else(|| DeepSeekClient::from_env().ok().map(Arc::new)),
@@ -76,6 +76,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/settings/providers", put(routes_settings::save_provider_handler).delete(routes_settings::delete_provider_handler))
         .route("/api/v1/settings/providers/probe", post(routes_settings::probe_provider_handler))
         .route("/api/v1/settings/roles", get(routes_settings::get_roles_handler).put(routes_settings::update_roles_handler))
+        .route("/api/v1/settings/policy", get(routes_settings::get_policy_handler).put(routes_settings::update_policy_handler))
+        .route("/api/v1/settings/policy/reset", post(routes_settings::reset_policy_handler))
         .route("/openapi.json", get(routes_runs::openapi_json))
         .route("/api/v1/architecture/manifest", get(routes_runs::architecture_manifest))
         .route("/api/v1/workflows", get(routes_runs::list_workflows))

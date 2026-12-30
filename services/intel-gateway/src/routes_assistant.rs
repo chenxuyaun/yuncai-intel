@@ -16,13 +16,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 use tokio_stream::{wrappers::UnboundedReceiverStream, Stream, StreamExt};
 
-const ASSISTANT_SYSTEM_PREFIX: &str = r#"你是「云说助手」，直接连接 PostgreSQL 18 真实情报库。
-原则：
-1. 说人话、抓重点、直接给结论与可拿走的成品。
-2. 事实与数据严格基于上下文里的冻结证据包 [E#]、真实指标与本次联网补充；没有证据支撑就坦诚说明。
-3. 当用户要求拟标题、改写开头、提炼观点、转小红书文案或润色全文时，直接输出成品。"#;
-
-/// Real streaming assistant grounded in PostgreSQL 18 evidence & optional DeepSeek live web search.
+/// Real streaming assistant grounded in PostgreSQL 18 evidence & optional configured live web search.
 pub async fn assistant_chat(
     State(st): State<GatewayState>,
     Json(body): Json<AssistantChatDto>,
@@ -107,13 +101,14 @@ pub async fn assistant_chat(
         let cb = move |delta: String| {
             let _ = tx_delta.send(Event::default().event("delta").data(serde_json::json!({ "delta": delta }).to_string()));
         };
+        let policy = router.policy().await;
         match router
             .complete_stream(
                 LlmRequest {
                     role: ModelRole::Assist,
-                    static_system_prefix: ASSISTANT_SYSTEM_PREFIX.into(),
+                    static_system_prefix: policy.assistant_prompt,
                     user_prompt: prompt,
-                    temperature: 0.6,
+                    temperature: policy.assistant_temperature,
                     json_mode: false,
                     prefer_pro: false,
                 },

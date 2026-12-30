@@ -28,14 +28,14 @@ struct IngestorSvc {
 
 impl IngestorSvc {
     async fn current_search_client(&self) -> Result<Arc<DeepSeekClient>, Status> {
-        if let Some((spec, key)) = self.router.active_provider_spec("deepseek").await
+        if let Some((spec, key)) = self.router.active_search_provider_spec(None).await
             && let Ok(c) = DeepSeekClient::from_parts(spec.base_url, key)
         {
             return Ok(Arc::new(c));
         }
         self.fallback_deepseek
             .clone()
-            .ok_or_else(|| Status::unavailable("未配置可用 DeepSeek Search/Fetch 凭证"))
+            .ok_or_else(|| Status::unavailable("未配置可用搜索/抓取供应商凭证（可在模型中心「策略与提示词」中指定搜索源）"))
     }
 }
 
@@ -63,8 +63,11 @@ impl IngestionService for IngestorSvc {
             .map_err(|e| Status::internal(e.to_string()))?;
 
         let search_client = self.current_search_client().await?;
+        let policy = self.router.policy().await;
+        let cap = policy.max_sources_limit.clamp(1, 20);
+        let max_hits = req.max_sources.clamp(1, cap) as usize;
         let hits = search_client
-            .search(&req.query, req.max_sources.clamp(1, 20) as usize)
+            .search(&req.query, max_hits)
             .await
             .map_err(|e| Status::unavailable(e.to_string()))?;
 

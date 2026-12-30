@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { PolicyPanel } from './PolicyPanel';
 import { CheckCircle2, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
 
 type WireProtocol = 'openai-compatible' | 'anthropic' | 'gemini' | 'local-workflow';
@@ -35,6 +36,8 @@ interface ProviderEntry {
   display_name: string;
   protocol: WireProtocol;
   base_url: string;
+  qps_limit?: number;
+  timeout_secs?: number;
   has_key: boolean;
   key_hint?: string | null;
   is_default: boolean;
@@ -52,8 +55,8 @@ interface WeChatView {
 const PROTOCOL_LABELS: Record<WireProtocol, string> = {
   'openai-compatible': 'OpenAI 兼容',
   anthropic: 'Anthropic Messages',
-  gemini: 'Google Gemini',
-  'local-workflow': '本机工作流',
+  gemini: 'Google Gemini（兼容端点）',
+  'local-workflow': '本机工作流（未接入适配器）',
 };
 
 const PURPOSE_LABELS: Record<ModelPurpose, string> = {
@@ -132,6 +135,7 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
   const [rolesOpen, setRolesOpen] = useState(false);
   const [savingRoles, setSavingRoles] = useState(false);
   const [wechat, setWechat] = useState<WeChatView | null>(null);
+  const [drawerTab, setDrawerTab] = useState<'models' | 'policy'>('models');
   const [expandedId, setExpandedId] = useState<string | null>('prov-muse2api');
   const [showAdvanced, setShowAdvanced] = useState(true);
   const [addingMode, setAddingMode] = useState<'closed' | 'catalog' | 'custom'>('closed');
@@ -145,6 +149,8 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [baseUrlInput, setBaseUrlInput] = useState('');
   const [protocolInput, setProtocolInput] = useState<WireProtocol>('openai-compatible');
+  const [qpsInput, setQpsInput] = useState('4.5');
+  const [timeoutInput, setTimeoutInput] = useState('120');
   const [newModelId, setNewModelId] = useState('');
   const [newModelName, setNewModelName] = useState('');
   const [newModelPurpose, setNewModelPurpose] = useState<ModelPurpose>('chat');
@@ -172,6 +178,8 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
     setDisplayNameInput(p.display_name);
     setBaseUrlInput(p.base_url);
     setProtocolInput(p.protocol);
+    setQpsInput(String(p.qps_limit ?? 4.5));
+    setTimeoutInput(String(p.timeout_secs ?? 120));
     setNewModelId('');
     setNewModelName('');
     setNewModelPurpose(p.provider_key === 'muse2api' ? 'image' : 'chat');
@@ -248,6 +256,8 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
         display_name: displayNameInput.trim() || p.display_name,
         base_url: baseUrlInput.trim().replace(/\/+$/, '') || p.base_url,
         protocol: protocolInput,
+        qps_limit: Number(qpsInput) > 0 ? Number(qpsInput) : (p.qps_limit ?? 4.5),
+        timeout_secs: Number(timeoutInput) >= 10 ? Math.round(Number(timeoutInput)) : (p.timeout_secs ?? 120),
       },
       { apiKey: keyInput }
     );
@@ -536,7 +546,28 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
           </span>
         </div>
 
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            type="button"
+            className={`tool-btn ${drawerTab === 'models' ? 'active' : ''}`}
+            onClick={() => setDrawerTab('models')}
+          >
+            模型与凭据
+          </button>
+          <button
+            type="button"
+            className={`tool-btn ${drawerTab === 'policy' ? 'active' : ''}`}
+            onClick={() => setDrawerTab('policy')}
+          >
+            策略与提示词
+          </button>
+        </div>
+
         <div className="mc-scroll">
+          {drawerTab === 'policy' ? (
+            <PolicyPanel onUpdated={onUpdated} />
+          ) : (
+            <>
           {/* Role Routing Section (P2) */}
           <div className={`mc-row ${rolesOpen ? 'open' : ''}`}>
             <div className="mc-row-head">
@@ -792,6 +823,16 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
                           <span>接口地址 Base URL</span>
                           <input className="insp-input" value={baseUrlInput} onChange={(e) => setBaseUrlInput(e.target.value)} />
                         </label>
+                        <div className="mc-grid-2">
+                          <label className="mc-field">
+                            <span>QPS 限制 (0.1–100)</span>
+                            <input className="insp-input tabular" type="number" step="0.5" min="0.1" max="100" value={qpsInput} onChange={(e) => setQpsInput(e.target.value)} />
+                          </label>
+                          <label className="mc-field">
+                            <span>超时秒数 (10–300)</span>
+                            <input className="insp-input tabular" type="number" step="10" min="10" max="300" value={timeoutInput} onChange={(e) => setTimeoutInput(e.target.value)} />
+                          </label>
+                        </div>
 
                         <div className="mc-models-box">
                           <div className="insp-row-between">
@@ -971,6 +1012,8 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
               </div>
             )}
           </div>
+            </>
+          )}
         </div>
       </aside>
     </div>

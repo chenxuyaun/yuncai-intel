@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod catalog;
 pub mod openai_compat;
+pub mod policy;
 pub mod pricing;
 pub mod router;
 
@@ -10,6 +11,10 @@ pub use catalog::{
     resolve_workspace_root, role_key, save_catalog_atomic, seeded_catalog,
     ConfigUpdatedEvent, ModelCatalogV2, ModelSpec, ProviderSpec, RoleTarget,
     CATALOG_SCHEMA_VERSION,
+};
+pub use policy::{
+    load_policy_from_disk, resolve_policy_path, save_policy_atomic, RuntimePolicy,
+    POLICY_SCHEMA_VERSION,
 };
 pub use pricing::compute_token_cost;
 pub use router::ModelRouter;

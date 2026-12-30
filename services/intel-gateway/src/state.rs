@@ -26,7 +26,7 @@ impl GatewayState {
     pub async fn reload_deepseek_search(&self) {
         let next = self
             .router
-            .active_provider_spec("deepseek")
+            .active_search_provider_spec(None)
             .await
             .and_then(|(spec, key)| DeepSeekClient::from_parts(spec.base_url, key).ok().map(Arc::new));
         *self.deepseek.write().await = next;

@@ -19,7 +19,7 @@ use contracts_proto::intel::v1::{
 };
 use domain_core::{
     audit_article_citations, insert_markdown_image_after_section, parse_verify_report,
-    parse_workflow_kind, AgentCheckpoint, ArticleDraft, REVIEWER_PREFIX,
+    parse_workflow_kind, AgentCheckpoint, ArticleDraft,
     WORKFLOW_KIND_IMAGE_BATCH, WORKFLOW_KIND_INTEL_ARTICLE,
 };
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
@@ -62,19 +62,16 @@ pub async fn derive_platform(
         .map(|b| b.items.iter().map(|i| i.ref_code.clone()).collect())
         .unwrap_or_default();
 
+    let policy = st.router.policy().await;
     let platform = body.platform.trim().to_lowercase();
     let (sys_prefix, platform_label, compliance_mode) = match platform.as_str() {
         "xiaohongshu" => (
-            r#"你是小红书科技内容编辑。只输出合法 JSON 对象：
-{ "title": "≤20字抓人标题", "body": "短段分行、有情绪钩子和实用清单，保留 [E#] 引用", "tags": ["标签1", "标签2", "标签3"], "cover_prompt": "适合封面生图的简洁中文画面描述（无文字）", "cited_refs": ["E1"] }
-严禁编造不在正文/证据包里的 [E#] 编号或数据。"#,
+            policy.derive_xhs_prompt.as_str(),
             "小红书图文",
             "manual-copy",
         ),
         "x_thread" => (
-            r#"你是 X (Twitter) 技术专栏作者。只输出合法 JSON 对象：
-{ "tweets": ["1/ 首条强钩子 ≤240字", "2/ 核心事实与 [E#]", "3/ 工程权衡与收束"], "cover_prompt": "简洁现代科技插画封面描述（无文字）", "cited_refs": ["E1"] }
-生成 3-5 条推文。严禁编造不在证据包里的 [E#] 编号或数据。"#,
+            policy.derive_x_prompt.as_str(),
             "X 线程",
             "manual-clipboard",
         ),
@@ -93,7 +90,7 @@ pub async fn derive_platform(
             role: ModelRole::Assist,
             static_system_prefix: sys_prefix.into(),
             user_prompt,
-            temperature: 0.65,
+            temperature: policy.derive_temperature,
             json_mode: true,
             prefer_pro: false,
         })
@@ -327,8 +324,12 @@ pub async fn generate_illustration(
     };
 
     let preview_path = format!("/api/v1/runs/{run_id}/illustrations/{image_id}");
-    let bind_addr = std::env::var("GATEWAY_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8088".into());
-    let local_url = format!("http://{bind_addr}{preview_path}");
+    let policy = st.router.policy().await;
+    let base_url = policy.public_base_url.unwrap_or_else(|| {
+        let bind_addr = std::env::var("GATEWAY_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8088".into());
+        format!("http://{bind_addr}")
+    });
+    let local_url = format!("{base_url}{preview_path}");
 
     let mut appended = false;
     let mut new_sha256: Option<String> = None;
@@ -554,18 +555,21 @@ pub async fn start_run(State(st): State<GatewayState>, Json(body): Json<CreateRu
         Ok(c) => c,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("连接 orchestrator gRPC 失败：{e}") }))).into_response(),
     };
+    let policy = st.router.policy().await;
+    let cap = policy.max_sources_limit.clamp(1, 20);
+    let max_sources = body.max_sources.unwrap_or(policy.default_max_sources).clamp(1, cap);
     let resp = client
         .start_workflow(StartWorkflowRequest {
             tenant_id: default_tenant_id().to_string(),
             topic_title: title.clone(),
             query: body.query.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| title.clone()),
             objective: body.objective.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| title.clone()),
-            max_sources: body.max_sources.unwrap_or(5),
+            max_sources,
             budget: Some(ProtoBudget {
-                max_turns: 16,
-                max_tool_calls: 24,
-                max_total_tokens: 250_000,
-                max_cost_usd: 1.5,
+                max_turns: policy.default_budget_max_turns,
+                max_tool_calls: policy.default_budget_max_tool_calls,
+                max_total_tokens: policy.default_budget_max_tokens,
+                max_cost_usd: policy.default_budget_max_cost_usd,
             }),
             idempotency_key: Uuid::now_v7().to_string(),
             traceparent: obs_telemetry::new_traceparent(),
@@ -917,11 +921,6 @@ pub async fn update_article(
     (StatusCode::OK, Json(run)).into_response()
 }
 
-const REVISER_PREFIX: &str = r#"你是严谨的专栏修订编辑。请严格基于【冻结证据包】与【审校问题清单】，逐条修订【上一版稿件】：
-1. 必须修复清单中的每条 unsupported_claim / contradiction / ai_tone / style 问题，不得引入证据包之外的事实、年限或数据。
-2. 保留原有的合法 [E#] 引用编号、整体结构与克制文风；删去无依据定级与 AI 模板过渡词。
-3. 只输出修订后的完整 Markdown 正文（以 # 标题开头），不要附带修改说明或代码块围栏。"#;
-
 /// One-click Write -> Verify -> Revise loop:
 /// revises the current article against the latest `verify_review_completed` findings via `ModelRole::Draft`,
 /// updates `article_sha256` (requiring fresh Ed25519 approval), and re-runs `ModelRole::Verify`.
@@ -1004,13 +1003,14 @@ pub async fn revise_article(
         prompt_parts.push(format!("【编辑补充要求】\n{note}"));
     }
 
+    let policy = st.router.policy().await;
     let draft_resp = match st
         .router
         .complete(LlmRequest {
             role: ModelRole::Draft,
-            static_system_prefix: REVISER_PREFIX.into(),
+            static_system_prefix: policy.reviser_prompt.clone(),
             user_prompt: prompt_parts.join("\n\n"),
-            temperature: 0.35,
+            temperature: policy.reviser_temperature,
             json_mode: false,
             prefer_pro: true,
         })
@@ -1084,9 +1084,9 @@ pub async fn revise_article(
             .router
             .complete(LlmRequest {
                 role: ModelRole::Verify,
-                static_system_prefix: REVIEWER_PREFIX.into(),
+                static_system_prefix: policy.reviewer_prompt.clone(),
                 user_prompt: review_prompt,
-                temperature: 0.1,
+                temperature: policy.reviewer_temperature,
                 json_mode: true,
                 prefer_pro: true,
             })

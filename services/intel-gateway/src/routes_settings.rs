@@ -66,6 +66,66 @@ pub async fn get_roles_handler() -> impl IntoResponse {
     }))
 }
 
+pub async fn get_policy_handler() -> impl IntoResponse {
+    let policy = settings::load_policy();
+    let providers: Vec<serde_json::Value> = settings::load_providers()
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "display_name": p.display_name,
+                "provider_key": p.provider_key,
+                "has_key": p.has_key,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "policy": policy,
+        "search_candidates": providers,
+    }))
+}
+
+pub async fn update_policy_handler(
+    State(st): State<GatewayState>,
+    Json(body): Json<infra_model_router::RuntimePolicy>,
+) -> impl IntoResponse {
+    match settings::save_policy(body) {
+        Ok(policy) => {
+            let cfg_ver = st.router.reload_from_disk().await;
+            st.reload_deepseek_search().await;
+            st.broadcast_config_updated(cfg_ver, None, "policy").await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "policy": policy,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+pub async fn reset_policy_handler(State(st): State<GatewayState>) -> impl IntoResponse {
+    match settings::reset_policy() {
+        Ok(policy) => {
+            let cfg_ver = st.router.reload_from_disk().await;
+            st.reload_deepseek_search().await;
+            st.broadcast_config_updated(cfg_ver, None, "policy").await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "policy": policy,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
 pub async fn update_roles_handler(
     State(st): State<GatewayState>,
     Json(body): Json<settings::UpdateRolesDto>,

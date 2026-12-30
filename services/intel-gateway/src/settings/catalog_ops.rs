@@ -3,8 +3,8 @@ use super::env_store::{
 };
 use super::types::{to_spec, ProviderEntry, ProviderView, SaveProviderDto, SettingsView};
 use infra_model_router::{
-    derive_env_key, ensure_default_role_bindings, load_catalog_from_disk, save_catalog_atomic,
-    ModelCatalogV2, RoleTarget,
+    derive_env_key, ensure_default_role_bindings, load_catalog_from_disk, load_policy_from_disk,
+    save_catalog_atomic, save_policy_atomic, ModelCatalogV2, RoleTarget, RuntimePolicy,
 };
 use std::collections::BTreeMap;
 
@@ -206,6 +206,30 @@ pub fn bump_catalog_version() -> Result<u64, String> {
     catalog.updated_at = chrono::Utc::now();
     save_catalog_atomic(&root, &catalog)?;
     Ok(catalog.config_version)
+}
+
+pub fn load_policy() -> RuntimePolicy {
+    load_policy_from_disk(&resolve_root())
+}
+
+pub fn save_policy(next: RuntimePolicy) -> Result<RuntimePolicy, String> {
+    let root = resolve_root();
+    let current = load_policy_from_disk(&root);
+    let mut sanitized = next.sanitized();
+    sanitized.policy_version = current.policy_version.saturating_add(1);
+    sanitized.updated_at = chrono::Utc::now();
+    save_policy_atomic(&root, &sanitized)?;
+    Ok(sanitized)
+}
+
+pub fn reset_policy() -> Result<RuntimePolicy, String> {
+    let root = resolve_root();
+    let current = load_policy_from_disk(&root);
+    let mut fresh = RuntimePolicy::default();
+    fresh.policy_version = current.policy_version.saturating_add(1);
+    fresh.updated_at = chrono::Utc::now();
+    save_policy_atomic(&root, &fresh)?;
+    Ok(fresh)
 }
 
 pub fn build_settings_view() -> SettingsView {

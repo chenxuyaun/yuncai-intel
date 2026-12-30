@@ -346,14 +346,19 @@ fn default_expand_prompt() -> bool {
 }
 
 impl ImageBatchInput {
-    pub fn normalized(mut self) -> Self {
+    pub fn normalized(self) -> Self {
+        self.normalized_with_max(4)
+    }
+
+    pub fn normalized_with_max(mut self, max_batch: u32) -> Self {
         self.prompt = self.prompt.trim().to_string();
-        self.count = self.count.clamp(1, 4);
-        let s = self.size.trim();
-        self.size = match s {
-            "1024x576" | "1024x1024" | "900x383" | "1280x544" | "576x1024" => s.to_string(),
-            _ => default_image_size(),
-        };
+        let cap = max_batch.clamp(1, 8);
+        self.count = self.count.clamp(1, cap);
+        let s = self.size.trim().to_ascii_lowercase();
+        let valid_wxh = s.split_once('x').is_some_and(|(w, h)| {
+            matches!((w.parse::<u32>(), h.parse::<u32>()), (Ok(wv), Ok(hv)) if (256..=2048).contains(&wv) && (256..=2048).contains(&hv))
+        });
+        self.size = if valid_wxh { s } else { default_image_size() };
         self.style_hint = self
             .style_hint
             .map(|x| x.trim().to_string())
@@ -680,6 +685,17 @@ mod tests {
         assert_eq!(normalized.count, 4);
         assert_eq!(normalized.size, "1024x576");
         assert_eq!(normalized.style_hint, None);
+
+        let custom = ImageBatchInput {
+            prompt: "test".into(),
+            count: 6,
+            size: "1200x630".into(),
+            style_hint: None,
+            expand_prompt: false,
+        }
+        .normalized_with_max(8);
+        assert_eq!(custom.count, 6);
+        assert_eq!(custom.size, "1200x630");
     }
 
     #[test]

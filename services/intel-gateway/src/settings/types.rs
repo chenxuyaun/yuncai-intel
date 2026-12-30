@@ -22,6 +22,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_qps_limit() -> f64 {
+    4.5
+}
+
+fn default_timeout_secs() -> u64 {
+    120
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderEntry {
     pub id: String,
@@ -29,6 +37,10 @@ pub struct ProviderEntry {
     pub display_name: String,
     pub protocol: String,
     pub base_url: String,
+    #[serde(default = "default_qps_limit")]
+    pub qps_limit: f64,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
     #[serde(default)]
     pub has_key: bool,
     #[serde(default)]
@@ -51,6 +63,8 @@ impl From<ProviderSpec> for ProviderEntry {
             display_name: spec.display_name,
             protocol: spec.protocol,
             base_url: spec.base_url,
+            qps_limit: spec.qps_limit,
+            timeout_secs: spec.timeout_secs,
             has_key: secret.is_some(),
             key_hint: secret.as_deref().map(mask_secret),
             is_default: spec.is_default,
@@ -144,8 +158,8 @@ pub(super) fn to_spec(p: ProviderEntry) -> ProviderSpec {
         protocol: p.protocol,
         base_url: p.base_url,
         env_key,
-        qps_limit: 4.5,
-        timeout_secs: 120,
+        qps_limit: if p.qps_limit.is_finite() { p.qps_limit.clamp(0.1, 100.0) } else { 4.5 },
+        timeout_secs: p.timeout_secs.clamp(10, 300),
         enabled: true,
         is_default: p.is_default,
         is_default_image: p.is_default_image,
