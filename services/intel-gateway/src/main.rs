@@ -47,11 +47,19 @@ const ASSISTANT_SYSTEM_PREFIX: &str = r#"你是「云说助手」，直接连接
 3. 当用户要求拟标题、改写开头、提炼观点、转小红书文案或润色全文时，直接输出成品。"#;
 
 #[derive(Clone)]
+struct Muse2ApiConfig {
+    base_url: String,
+    api_key: String,
+    model: String,
+}
+
+#[derive(Clone)]
 struct GatewayState {
     pg: Arc<PostgresStore>,
     seaweed: Option<Arc<SeaweedFsStore>>,
     ch: Option<Arc<ClickHouseClient>>,
     deepseek: Option<Arc<DeepSeekClient>>,
+    muse: Option<Muse2ApiConfig>,
     http: reqwest::Client,
     nats_monitor_url: String,
     orchestrator_grpc_url: String,
@@ -64,6 +72,7 @@ struct HealthDto {
     postgres_connected: bool,
     clickhouse_enabled: bool,
     deepseek_configured: bool,
+    muse2api_configured: bool,
     freepublish_blocked: bool,
 }
 
@@ -109,13 +118,282 @@ struct AssistantChatDto {
     search_web: bool,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+struct DeriveDto {
+    platform: String, // "xiaohongshu" | "x_thread"
+    tone: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+struct CoverDto {
+    prompt: Option<String>,
+    size: Option<String>,
+}
+
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Yuncai Intel Distributed OpenAPI", version = "2.0.0"),
-    paths(health, command_overview, architecture_manifest, preview_snapshot, start_run, get_run, get_run_trace, fork_run, update_article, decide_approval),
-    components(schemas(HealthDto, CreateRunDto, ApprovalDto, ForkDto, UpdateArticleDto, AssistantChatDto, AssistantMsgDto))
+    paths(health, command_overview, architecture_manifest, preview_snapshot, derive_platform, generate_cover, start_run, get_run, get_run_trace, fork_run, update_article, decide_approval),
+    components(schemas(HealthDto, CreateRunDto, DeriveDto, CoverDto, ApprovalDto, ForkDto, UpdateArticleDto, AssistantChatDto, AssistantMsgDto))
 )]
 struct ApiDoc;
+
+fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".into());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        let a = val(chunk[0]).ok_or("invalid base64 char")?;
+        let b = val(chunk[1]).ok_or("invalid base64 char")?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).ok_or("invalid base64 char")?;
+            out.push(((b & 0x0f) << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).ok_or("invalid base64 char")?;
+                out.push(((c & 0x03) << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[utoipa::path(post, path = "/api/v1/runs/{run_id}/derive", request_body = DeriveDto, responses((status = 200)))]
+async fn derive_platform(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    Json(body): Json<DeriveDto>,
+) -> impl IntoResponse {
+    let Some(deepseek) = &st.deepseek else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置 DEEPSEEK_API_KEY" }))).into_response();
+    };
+    let run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let Some(article) = &run.article else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "任务尚未生成文章，无法派生" }))).into_response();
+    };
+
+    let valid_codes: std::collections::HashSet<String> = run
+        .evidence_bundle
+        .as_ref()
+        .map(|b| b.items.iter().map(|i| i.ref_code.clone()).collect())
+        .unwrap_or_default();
+
+    let platform = body.platform.trim().to_lowercase();
+    let (sys_prefix, platform_label, compliance_mode) = match platform.as_str() {
+        "xiaohongshu" => (
+            r#"你是小红书科技内容编辑。只输出合法 JSON 对象：
+{ "title": "≤20字抓人标题", "body": "短段分行、有情绪钩子和实用清单，保留 [E#] 引用", "tags": ["标签1", "标签2", "标签3"], "cover_prompt": "适合封面生图的简洁中文画面描述（无文字）", "cited_refs": ["E1"] }
+严禁编造不在正文/证据包里的 [E#] 编号或数据。"#,
+            "小红书图文",
+            "manual-copy",
+        ),
+        "x_thread" => (
+            r#"你是 X (Twitter) 技术专栏作者。只输出合法 JSON 对象：
+{ "tweets": ["1/ 首条强钩子 ≤240字", "2/ 核心事实与 [E#]", "3/ 工程权衡与收束"], "cover_prompt": "简洁现代科技插画封面描述（无文字）", "cited_refs": ["E1"] }
+生成 3-5 条推文。严禁编造不在证据包里的 [E#] 编号或数据。"#,
+            "X 线程",
+            "manual-clipboard",
+        ),
+        _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "platform 仅支持 xiaohongshu 或 x_thread" }))).into_response(),
+    };
+
+    let tone_note = body.tone.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("克制专业、有信息密度");
+    let user_prompt = format!(
+        "派生平台：{platform_label}\n语气：{tone_note}\n允许引用编号：{:?}\n\n【原文章】\n{}",
+        valid_codes, article.markdown
+    );
+
+    let llm_resp = match deepseek
+        .complete(LlmRequest {
+            static_system_prefix: sys_prefix.into(),
+            user_prompt,
+            temperature: 0.65,
+            json_mode: true,
+            prefer_pro: false,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let mut derived: serde_json::Value = match serde_json::from_str(&llm_resp.content) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("派生 JSON 解析失败：{e}") }))).into_response(),
+    };
+
+    let raw_refs: Vec<String> = derived
+        .get("cited_refs")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let kept_refs: Vec<String> = raw_refs.iter().filter(|c| valid_codes.contains(*c)).cloned().collect();
+    let dropped_refs: Vec<String> = raw_refs.iter().filter(|c| !valid_codes.contains(*c)).cloned().collect();
+
+    if let Some(obj) = derived.as_object_mut() {
+        obj.insert("platform".into(), serde_json::json!(platform));
+        obj.insert("compliance_mode".into(), serde_json::json!(compliance_mode));
+        obj.insert("valid_refs".into(), serde_json::json!(kept_refs));
+        obj.insert("dropped_refs".into(), serde_json::json!(dropped_refs));
+        obj.insert("cost_usd".into(), serde_json::json!(llm_resp.cost_usd));
+        obj.insert("source_article_sha256".into(), serde_json::json!(article.article_sha256));
+    }
+
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            "editor_assistant",
+            "platform_derived",
+            article.id,
+            serde_json::json!({ "platform": platform, "compliance_mode": compliance_mode, "valid_refs": kept_refs }),
+        )
+        .await;
+
+    (StatusCode::OK, Json(derived)).into_response()
+}
+
+#[utoipa::path(post, path = "/api/v1/runs/{run_id}/cover", request_body = CoverDto, responses((status = 200)))]
+async fn generate_cover(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    Json(body): Json<CoverDto>,
+) -> impl IntoResponse {
+    let Some(muse) = &st.muse else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "未配置 Muse2API 图片生成服务：请在环境变量中设置 MUSE2API_BASE_URL 与 MUSE2API_API_KEY（不伪造假封面）",
+                "required_env": ["MUSE2API_BASE_URL", "MUSE2API_API_KEY"]
+            })),
+        )
+            .into_response();
+    };
+    let Some(seaweed) = &st.seaweed else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置 SEAWEEDFS_S3_URL" }))).into_response();
+    };
+    let run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let prompt = body
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let t = run.article.as_ref().map(|a| a.title.as_str()).unwrap_or(&run.objective);
+            format!("极简瑞士工程美学插画封面，无任何文字，主题：{t}，浅灰白与靛蓝青绿点缀，留白克制，专业出版质感")
+        });
+    let size = body.size.as_deref().unwrap_or("1280x544");
+    let url = format!("{}/images/generations", muse.base_url.trim_end_matches('/'));
+    let resp = match st
+        .http
+        .post(&url)
+        .bearer_auth(&muse.api_key)
+        .timeout(Duration::from_secs(90))
+        .json(&serde_json::json!({
+            "model": muse.model,
+            "prompt": prompt,
+            "size": size,
+            "n": 1,
+            "response_format": "b64_json"
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("调用 Muse2API 失败：{e}") }))).into_response(),
+    };
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("Muse2API 返回 HTTP {code}：{text}") }))).into_response();
+    }
+    let json: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let png_bytes = if let Some(b64) = json.pointer("/data/0/b64_json").and_then(|v| v.as_str()) {
+        match decode_base64_simple(b64) {
+            Ok(b) => b,
+            Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("封面 base64 解码失败：{e}") }))).into_response(),
+        }
+    } else if let Some(img_url) = json.pointer("/data/0/url").and_then(|v| v.as_str()) {
+        match st.http.get(img_url).timeout(Duration::from_secs(30)).send().await {
+            Ok(r) if r.status().is_success() => r.bytes().await.map(|b| b.to_vec()).unwrap_or_default(),
+            _ => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": "下载 Muse2API 返回的封面 URL 失败" }))).into_response(),
+        }
+    } else {
+        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": "Muse2API 未返回 b64_json 或 url" }))).into_response();
+    };
+    if png_bytes.is_empty() {
+        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": "封面字节为空" }))).into_response();
+    }
+    let key = format!("{}/covers/{run_id}.png", run.tenant_id);
+    let s3_uri = match seaweed.put_raw_object(&key, "image/png", &png_bytes).await {
+        Ok(u) => u,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            "muse2api",
+            "cover_generated",
+            run.article.as_ref().map(|a| a.id).unwrap_or(run.id),
+            serde_json::json!({ "s3_uri": s3_uri, "bytes": png_bytes.len(), "size": size }),
+        )
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "run_id": run_id,
+            "s3_uri": s3_uri,
+            "bytes": png_bytes.len(),
+            "preview_url": format!("/api/v1/runs/{run_id}/cover")
+        })),
+    )
+        .into_response()
+}
+
+async fn get_cover(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
+    let Some(seaweed) = &st.seaweed else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "seaweedfs not configured").into_response();
+    };
+    let key = format!("{}/covers/{run_id}.png", default_tenant_id());
+    match seaweed.get_raw_object(&key).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "image/png")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "cover not generated").into_response(),
+    }
+}
 
 #[utoipa::path(get, path = "/api/v1/snapshots/{snapshot_id}/preview", responses((status = 200)))]
 async fn preview_snapshot(State(st): State<GatewayState>, Path(snapshot_id): Path<Uuid>) -> impl IntoResponse {
@@ -169,6 +447,7 @@ async fn health(State(st): State<GatewayState>) -> Json<HealthDto> {
         postgres_connected: true,
         clickhouse_enabled: st.ch.is_some(),
         deepseek_configured: st.deepseek.is_some(),
+        muse2api_configured: st.muse.is_some(),
         freepublish_blocked: true,
     })
 }
@@ -335,6 +614,7 @@ async fn get_run_trace(State(st): State<GatewayState>, Path(run_id): Path<Uuid>)
                 "postgres_connected": true,
                 "clickhouse_enabled": st.ch.is_some(),
                 "deepseek_configured": st.deepseek.is_some(),
+                "muse2api_configured": st.muse.is_some(),
                 "freepublish_blocked": true,
                 "orchestrator_grpc_url": st.orchestrator_grpc_url,
             }),
@@ -687,6 +967,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seaweed = SeaweedFsStore::from_env().ok().map(Arc::new);
     let ch = ClickHouseClient::from_env().ok().map(Arc::new);
     let deepseek = DeepSeekClient::from_env().ok().map(Arc::new);
+    let muse = match (
+        std::env::var("MUSE2API_BASE_URL").ok().filter(|s| !s.trim().is_empty()),
+        std::env::var("MUSE2API_API_KEY").ok().filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(base_url), Some(api_key)) => Some(Muse2ApiConfig {
+            base_url,
+            api_key,
+            model: std::env::var("MUSE2API_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "muse-image".into()),
+        }),
+        _ => None,
+    };
     let orchestrator_grpc_url = std::env::var("ORCHESTRATOR_GRPC_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:50052".into());
     let nats_monitor_url = std::env::var("NATS_MONITOR_URL")
@@ -700,6 +994,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         seaweed,
         ch,
         deepseek,
+        muse,
         http,
         nats_monitor_url,
         orchestrator_grpc_url,
@@ -710,6 +1005,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/openapi.json", get(openapi_json))
         .route("/api/v1/architecture/manifest", get(architecture_manifest))
         .route("/api/v1/snapshots/{snapshot_id}/preview", get(preview_snapshot))
+        .route("/api/v1/runs/{run_id}/derive", post(derive_platform))
+        .route("/api/v1/runs/{run_id}/cover", post(generate_cover).get(get_cover))
         .route("/api/v1/command/overview", get(command_overview))
         .route("/api/v1/runs", post(start_run))
         .route("/api/v1/runs/{run_id}", get(get_run))

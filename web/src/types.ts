@@ -179,6 +179,7 @@ export interface RunTraceData {
     postgres_connected: boolean;
     clickhouse_enabled: boolean;
     deepseek_configured: boolean;
+    muse2api_configured?: boolean;
     freepublish_blocked: boolean;
     orchestrator_grpc_url: string;
   };
@@ -220,5 +221,6 @@ export interface HealthDto {
   postgres_connected: boolean;
   clickhouse_enabled: boolean;
   deepseek_configured: boolean;
+  muse2api_configured?: boolean;
   freepublish_blocked: boolean;
 }

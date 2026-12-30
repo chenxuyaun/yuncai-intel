@@ -68,6 +68,46 @@ impl SeaweedFsStore {
         Ok((buf, truncated))
     }
 
+    /// Stores raw image bytes (e.g. bespoke generated cover PNG) in SeaweedFS.
+    pub async fn put_raw_object(&self, key: &str, content_type: &str, bytes: &[u8]) -> Result<String, PortError> {
+        let url = format!("{}/{}/{key}", self.s3_endpoint, self.bucket);
+        let resp = self
+            .http
+            .put(&url)
+            .header("Content-Type", content_type)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| PortError::Storage(format!("SeaweedFS PUT 对象失败：{e}")))?;
+        if !resp.status().is_success() {
+            return Err(PortError::Storage(format!(
+                "SeaweedFS PUT 对象返回 HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(format!("s3://{}/{key}", self.bucket))
+    }
+
+    pub async fn get_raw_object(&self, key: &str) -> Result<Vec<u8>, PortError> {
+        let url = format!("{}/{}/{key}", self.s3_endpoint, self.bucket);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| PortError::Storage(format!("SeaweedFS GET 对象失败：{e}")))?;
+        if !resp.status().is_success() {
+            return Err(PortError::Storage(format!(
+                "SeaweedFS GET 对象返回 HTTP {}",
+                resp.status()
+            )));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| PortError::Storage(format!("读取 SeaweedFS 对象失败：{e}")))
+    }
+
     pub async fn ensure_bucket(&self) -> Result<(), PortError> {
         let url = format!("{}/{}", self.s3_endpoint, self.bucket);
         let head = self

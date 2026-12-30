@@ -82,6 +82,65 @@ export function NodeInspector({
   const [previewSnapId, setPreviewSnapId] = useState<string | null>(null);
   const [previewData, setPreviewData] = useState<{ text: string; byte_len: number; truncated: boolean; masked: number } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [deriveBusy, setDeriveBusy] = useState<string | null>(null);
+  const [derived, setDerived] = useState<{
+    platform: string;
+    compliance_mode: string;
+    title?: string;
+    body?: string;
+    tags?: string[];
+    tweets?: string[];
+    cover_prompt?: string;
+    valid_refs?: string[];
+    dropped_refs?: string[];
+    cost_usd?: number;
+  } | null>(null);
+  const [coverBusy, setCoverBusy] = useState(false);
+  const [coverUrl, setCoverUrl] = useState<string | null>(null);
+  const [coverMsg, setCoverMsg] = useState<string | null>(null);
+
+  const runDerive = async (platform: 'xiaohongshu' | 'x_thread') => {
+    if (!trace?.run.id) return;
+    setDeriveBusy(platform);
+    setDerived(null);
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(trace.run.id)}/derive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      setDerived(d);
+      onNotice(platform === 'xiaohongshu' ? '已生成小红书图文派生文案' : '已生成 X 线程（仅人工复制）');
+    } catch (e) {
+      onNotice(`派生失败：${e instanceof Error ? e.message : ''}`);
+    } finally {
+      setDeriveBusy(null);
+    }
+  };
+
+  const runCover = async () => {
+    if (!trace?.run.id) return;
+    setCoverBusy(true);
+    setCoverMsg(null);
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(trace.run.id)}/cover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: derived?.cover_prompt || undefined, size: '1280x544' }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      setCoverUrl(`${d.preview_url}?t=${Date.now()}`);
+      setCoverMsg(`已存入 SeaweedFS（${d.bytes} B）`);
+      onNotice('封面已生成并保存至 SeaweedFS');
+    } catch (e) {
+      setCoverMsg(e instanceof Error ? e.message : '封面生成失败');
+    } finally {
+      setCoverBusy(false);
+    }
+  };
 
   const toggleSnapPreview = async (snapId: string) => {
     if (previewSnapId === snapId) {
@@ -592,6 +651,76 @@ export function NodeInspector({
                     ) : (
                       <div className="insp-article">{trace.run.article.markdown}</div>
                     )}
+
+                    <div style={{ marginTop: 6, paddingTop: 10, borderTop: '1px dashed #E2E8F0', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div className="insp-row-between">
+                        <strong style={{ fontSize: 12 }}>多平台一键派生 &amp; 封面</strong>
+                        <span className={`rf-status-pill status-${trace.gateway?.muse2api_configured ? 'done' : 'dormant'}`}>
+                          Muse2API {trace.gateway?.muse2api_configured ? '已配置' : '未配置'}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button type="button" className="tool-btn" disabled={deriveBusy !== null} onClick={() => void runDerive('xiaohongshu')}>
+                          {deriveBusy === 'xiaohongshu' ? '生成中…' : '小红书图文'}
+                        </button>
+                        <button type="button" className="tool-btn" disabled={deriveBusy !== null} onClick={() => void runDerive('x_thread')}>
+                          {deriveBusy === 'x_thread' ? '生成中…' : 'X 线程（仅复制）'}
+                        </button>
+                        <button type="button" className="tool-btn" disabled={coverBusy} onClick={() => void runCover()}>
+                          {coverBusy ? '生图中…' : '生成封面图'}
+                        </button>
+                      </div>
+                      {coverMsg && <span className="insp-muted">{coverMsg}</span>}
+                      {coverUrl && (
+                        <img
+                          src={coverUrl}
+                          alt="Muse2API 生成封面"
+                          style={{ width: '100%', borderRadius: 10, border: '1px solid #E2E8F0' }}
+                        />
+                      )}
+                      {derived && (
+                        <div className="insp-item" style={{ gap: 6 }}>
+                          <div className="insp-row-between">
+                            <strong>{derived.platform === 'xiaohongshu' ? '小红书图文文案' : 'X 线程'}</strong>
+                            <span className="insp-pill-gray">{derived.compliance_mode}</span>
+                          </div>
+                          {derived.platform === 'xiaohongshu' ? (
+                            <>
+                              <div style={{ fontSize: 12.5, fontWeight: 700 }}>{derived.title}</div>
+                              <div className="insp-article" style={{ maxHeight: 170, flexShrink: 0 }}>{derived.body}</div>
+                              <div className="insp-chip-wrap">
+                                {(derived.tags ?? []).map((t) => <span key={t} className="insp-ref-pill">#{t}</span>)}
+                              </div>
+                            </>
+                          ) : (
+                            <div className="insp-list">
+                              {(derived.tweets ?? []).map((tw, i) => (
+                                <div key={i} className="insp-article" style={{ maxHeight: 110, flexShrink: 0, padding: 8 }}>{tw}</div>
+                              ))}
+                            </div>
+                          )}
+                          <div className="insp-row-between">
+                            <span className="insp-muted tabular">
+                              合法引用 {(derived.valid_refs ?? []).join(', ') || '—'} · 剔除 {(derived.dropped_refs ?? []).length}
+                            </span>
+                            <button
+                              type="button"
+                              className="link-btn"
+                              onClick={() => {
+                                const text =
+                                  derived.platform === 'xiaohongshu'
+                                    ? `${derived.title ?? ''}\n\n${derived.body ?? ''}\n\n${(derived.tags ?? []).map((t) => `#${t}`).join(' ')}`
+                                    : (derived.tweets ?? []).join('\n\n---\n\n');
+                                void navigator.clipboard.writeText(text);
+                                onNotice('已复制派生文案（人工粘贴发布）');
+                              }}
+                            >
+                              复制文案
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </>
                 ) : (
                   <p className="insp-empty">当前任务尚未产出成稿。</p>
