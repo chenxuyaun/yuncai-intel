@@ -7,6 +7,7 @@ members = [
     "crates/ports",
     "crates/infra-ssrf",
     "crates/infra-deepseek",
+    "crates/infra-model-router",
     "crates/infra-postgres",
     "crates/infra-nats",
     "crates/infra-seaweedfs",
@@ -62,6 +63,7 @@ domain-core = { path = "crates/domain-core" }
 ports = { path = "crates/ports" }
 infra-ssrf = { path = "crates/infra-ssrf" }
 infra-deepseek = { path = "crates/infra-deepseek" }
+infra-model-router = { path = "crates/infra-model-router" }
 infra-postgres = { path = "crates/infra-postgres" }
 infra-nats = { path = "crates/infra-nats" }
 infra-seaweedfs = { path = "crates/infra-seaweedfs" }

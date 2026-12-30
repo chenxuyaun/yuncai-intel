@@ -9,6 +9,7 @@ chrono.workspace = true
 contracts-proto.workspace = true
 domain-core.workspace = true
 infra-deepseek.workspace = true
+infra-model-router.workspace = true
 infra-nats.workspace = true
 infra-postgres.workspace = true
 infra-seaweedfs.workspace = true

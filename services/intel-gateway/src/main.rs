@@ -24,10 +24,12 @@ use contracts_proto::intel::v1::{
 use domain_core::{audit_article_citations, clean_raw_text, ArticleDraft};
 use infra_clickhouse::ClickHouseClient;
 use infra_deepseek::DeepSeekClient;
+use infra_model_router::{ConfigUpdatedEvent, ModelRouter};
+use infra_nats::{NatsBus, SUBJECT_MODELS_CONFIG_UPDATED};
 use infra_postgres::PostgresStore;
 use infra_seaweedfs::SeaweedFsStore;
 use obs_telemetry::new_traceparent;
-use ports::{KnowledgeStorePort, LlmPort, LlmRequest, SearchPort};
+use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole, SearchPort};
 use serde::{Deserialize, Serialize};
 use shared_kernel::{default_tenant_id, sha256_hex};
 use std::convert::Infallible;
@@ -48,22 +50,48 @@ const ASSISTANT_SYSTEM_PREFIX: &str = r#"你是「云说助手」，直接连接
 3. 当用户要求拟标题、改写开头、提炼观点、转小红书文案或润色全文时，直接输出成品。"#;
 
 #[derive(Clone)]
-struct Muse2ApiConfig {
-    base_url: String,
-    api_key: String,
-    model: String,
-}
-
-#[derive(Clone)]
 struct GatewayState {
     pg: Arc<PostgresStore>,
     seaweed: Option<Arc<SeaweedFsStore>>,
     ch: Option<Arc<ClickHouseClient>>,
+    nats: Option<NatsBus>,
+    router: ModelRouter,
     deepseek: Arc<tokio::sync::RwLock<Option<Arc<DeepSeekClient>>>>,
-    muse: Arc<tokio::sync::RwLock<Option<Muse2ApiConfig>>>,
     http: reqwest::Client,
     nats_monitor_url: String,
     orchestrator_grpc_url: String,
+}
+
+impl GatewayState {
+    async fn reload_deepseek_search(&self) {
+        let next = self
+            .router
+            .active_provider_spec("deepseek")
+            .await
+            .and_then(|(spec, key)| {
+                let model = spec
+                    .models
+                    .iter()
+                    .find(|m| m.enabled && m.purpose == "chat")
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "deepseek-chat".into());
+                DeepSeekClient::from_parts(spec.base_url, key, model, "deepseek-chat".into())
+                    .ok()
+                    .map(Arc::new)
+            });
+        *self.deepseek.write().await = next;
+    }
+
+    async fn broadcast_config_updated(&self, version: u64, provider_id: Option<String>, action: &str) {
+        if let Some(nats) = &self.nats {
+            let ev = ConfigUpdatedEvent::new(version, provider_id, action);
+            if let Ok(val) = serde_json::to_value(&ev)
+                && let Err(e) = nats.publish_core_json(SUBJECT_MODELS_CONFIG_UPDATED, &val).await
+            {
+                tracing::warn!(error = %e, "failed to broadcast models config update via NATS");
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -139,70 +167,21 @@ struct CoverDto {
 )]
 struct ApiDoc;
 
-fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if clean.len() % 4 != 0 {
-        return Err("invalid base64 length".into());
-    }
-    let val = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    for chunk in clean.chunks(4) {
-        let a = val(chunk[0]).ok_or("invalid base64 char")?;
-        let b = val(chunk[1]).ok_or("invalid base64 char")?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2]).ok_or("invalid base64 char")?;
-            out.push(((b & 0x0f) << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3]).ok_or("invalid base64 char")?;
-                out.push(((c & 0x03) << 6) | d);
-            }
-        }
-    }
-    Ok(out)
-}
-
 async fn save_provider_handler(
     State(st): State<GatewayState>,
     Json(body): Json<settings::SaveProviderDto>,
 ) -> impl IntoResponse {
-    let is_image = body.provider.is_default_image || body.provider.provider_key == "muse2api";
-    let is_deepseek = body.provider.provider_key == "deepseek";
+    let changed_id = body.provider.id.clone();
     match settings::upsert_provider(body) {
-        Ok((providers, message)) => {
-            if is_image {
-                let next_muse = match (
-                    settings::read_env_value("MUSE2API_BASE_URL"),
-                    settings::read_env_value("MUSE2API_API_KEY"),
-                ) {
-                    (Some(base_url), Some(api_key)) => Some(Muse2ApiConfig {
-                        base_url,
-                        api_key,
-                        model: settings::read_env_value("MUSE2API_MODEL").unwrap_or_else(|| "muse-image".into()),
-                    }),
-                    _ => None,
-                };
-                *st.muse.write().await = next_muse;
-            }
-            if is_deepseek {
-                *st.deepseek.write().await = DeepSeekClient::from_env().ok().map(Arc::new);
-            }
+        Ok((providers, config_version, message)) => {
+            st.router.reload_from_disk().await;
+            st.reload_deepseek_search().await;
+            st.broadcast_config_updated(config_version, Some(changed_id), "upsert").await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true,
+                    "config_version": config_version,
                     "message": message,
                     "providers": providers,
                     "settings": settings::build_settings_view()
@@ -214,9 +193,58 @@ async fn save_provider_handler(
     }
 }
 
-async fn delete_provider_handler(Json(body): Json<settings::DeleteProviderDto>) -> impl IntoResponse {
+async fn delete_provider_handler(
+    State(st): State<GatewayState>,
+    Json(body): Json<settings::DeleteProviderDto>,
+) -> impl IntoResponse {
+    let removed_id = body.id.clone();
     match settings::delete_provider(&body.id) {
-        Ok(providers) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "providers": providers, "settings": settings::build_settings_view() }))).into_response(),
+        Ok((providers, config_version)) => {
+            st.router.reload_from_disk().await;
+            st.reload_deepseek_search().await;
+            st.broadcast_config_updated(config_version, Some(removed_id), "delete").await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "config_version": config_version,
+                    "providers": providers,
+                    "settings": settings::build_settings_view()
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn get_roles_handler() -> impl IntoResponse {
+    let cat = settings::load_catalog();
+    Json(serde_json::json!({
+        "config_version": cat.config_version,
+        "role_bindings": cat.role_bindings,
+    }))
+}
+
+async fn update_roles_handler(
+    State(st): State<GatewayState>,
+    Json(body): Json<settings::UpdateRolesDto>,
+) -> impl IntoResponse {
+    match settings::update_role_bindings(body.role_bindings) {
+        Ok((cat, config_version)) => {
+            st.router.reload_from_disk().await;
+            st.broadcast_config_updated(config_version, None, "role_bindings").await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "config_version": config_version,
+                    "role_bindings": cat.role_bindings,
+                    "settings": settings::build_settings_view()
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }
@@ -305,17 +333,7 @@ async fn put_settings(
                 updates.push(("DEEPSEEK_API_KEY", Some(k)));
             }
             settings::merge_write_dotenv(&updates).map(|_| {
-                if let Some(k) = key {
-                    unsafe { std::env::set_var("DEEPSEEK_API_KEY", k); }
-                }
-                if let Some(b) = base {
-                    unsafe { std::env::set_var("DEEPSEEK_API_BASE", b); }
-                }
-                if let Some(m) = model {
-                    unsafe { std::env::set_var("DEEPSEEK_MODEL", m); }
-                }
-                restart_needed = true;
-                "已保存 DeepSeek 配置至本机 .env（网关已热更新，ingestor/decomposer/orchestrator 重启后同步）".to_string()
+                "已保存 DeepSeek 配置至本机 .env（已广播跨服务热更新）".to_string()
             })
         }
         "muse2api" => {
@@ -363,27 +381,13 @@ async fn put_settings(
     }
     let msg = res.unwrap();
 
-    // Hot-reload Muse2API & DeepSeek inside gateway
-    if body.group == "muse2api" {
-        let next_muse = match (
-            settings::read_env_value("MUSE2API_BASE_URL"),
-            settings::read_env_value("MUSE2API_API_KEY"),
-        ) {
-            (Some(base_url), Some(api_key)) => Some(Muse2ApiConfig {
-                base_url,
-                api_key,
-                model: settings::read_env_value("MUSE2API_MODEL").unwrap_or_else(|| "muse-image".into()),
-            }),
-            _ => None,
-        };
-        *st.muse.write().await = next_muse;
-    } else if body.group == "deepseek" {
-        let next_ds = if body.clear_key == Some(true) {
-            None
-        } else {
-            DeepSeekClient::from_env().ok().map(Arc::new)
-        };
-        *st.deepseek.write().await = next_ds;
+    // Hot-reload ModelRouter & DeepSeek search client across services (no restart, no global env mutation)
+    let cfg_ver = settings::bump_catalog_version().unwrap_or(0);
+    st.router.reload_from_disk().await;
+    st.reload_deepseek_search().await;
+    if cfg_ver > 0 {
+        let action = if body.clear_key == Some(true) { "delete" } else { "upsert" };
+        st.broadcast_config_updated(cfg_ver, None, action).await;
     }
 
     (
@@ -475,10 +479,9 @@ async fn derive_platform(
     Path(run_id): Path<Uuid>,
     Json(body): Json<DeriveDto>,
 ) -> impl IntoResponse {
-    let ds_guard = st.deepseek.read().await.clone();
-    let Some(deepseek) = ds_guard else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置 DEEPSEEK_API_KEY" }))).into_response();
-    };
+    if !st.router.has_ready_provider(ModelRole::Assist).await {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置可用对话供应商或 API Key" }))).into_response();
+    }
     let run = match st.pg.get_run(run_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
@@ -519,8 +522,10 @@ async fn derive_platform(
         valid_codes, article.markdown
     );
 
-    let llm_resp = match deepseek
+    let llm_resp = match st
+        .router
         .complete(LlmRequest {
+            role: ModelRole::Assist,
             static_system_prefix: sys_prefix.into(),
             user_prompt,
             temperature: 0.65,
@@ -575,17 +580,16 @@ async fn generate_cover(
     Path(run_id): Path<Uuid>,
     Json(body): Json<CoverDto>,
 ) -> impl IntoResponse {
-    let muse_guard = st.muse.read().await.clone();
-    let Some(muse) = muse_guard else {
+    if !st.router.has_ready_provider(ModelRole::Image).await {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
-                "error": "未配置 Muse2API 图片生成服务：请在环境变量中设置 MUSE2API_BASE_URL 与 MUSE2API_API_KEY（不伪造假封面）",
+                "error": "未配置可用生图服务：请在模型中心配置默认生图通道与 API Key（不伪造假封面）",
                 "required_env": ["MUSE2API_BASE_URL", "MUSE2API_API_KEY"]
             })),
         )
             .into_response();
-    };
+    }
     let Some(seaweed) = &st.seaweed else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置 SEAWEEDFS_S3_URL" }))).into_response();
     };
@@ -605,52 +609,21 @@ async fn generate_cover(
             format!("极简瑞士工程美学插画封面，无任何文字，主题：{t}，浅灰白与靛蓝青绿点缀，留白克制，专业出版质感")
         });
     let size = body.size.as_deref().unwrap_or("1280x544");
-    let url = format!("{}/images/generations", muse.base_url.trim_end_matches('/'));
-    let resp = match st
-        .http
-        .post(&url)
-        .bearer_auth(&muse.api_key)
-        .timeout(Duration::from_secs(90))
-        .json(&serde_json::json!({
-            "model": muse.model,
-            "prompt": prompt,
-            "size": size,
-            "n": 1,
-            "response_format": "b64_json"
-        }))
-        .send()
+    let img = match st
+        .router
+        .generate(ImageGenRequest {
+            prompt,
+            size: size.to_string(),
+            style_hint: None,
+        })
         .await
     {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("调用 Muse2API 失败：{e}") }))).into_response(),
-    };
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("Muse2API 返回 HTTP {code}：{text}") }))).into_response();
-    }
-    let json: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
+        Ok(res) => res,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     };
-    let png_bytes = if let Some(b64) = json.pointer("/data/0/b64_json").and_then(|v| v.as_str()) {
-        match decode_base64_simple(b64) {
-            Ok(b) => b,
-            Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("封面 base64 解码失败：{e}") }))).into_response(),
-        }
-    } else if let Some(img_url) = json.pointer("/data/0/url").and_then(|v| v.as_str()) {
-        match st.http.get(img_url).timeout(Duration::from_secs(30)).send().await {
-            Ok(r) if r.status().is_success() => r.bytes().await.map(|b| b.to_vec()).unwrap_or_default(),
-            _ => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": "下载 Muse2API 返回的封面 URL 失败" }))).into_response(),
-        }
-    } else {
-        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": "Muse2API 未返回 b64_json 或 url" }))).into_response();
-    };
-    if png_bytes.is_empty() {
-        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": "封面字节为空" }))).into_response();
-    }
+    let png_bytes = img.bytes;
     let key = format!("{}/covers/{run_id}.png", run.tenant_id);
-    let s3_uri = match seaweed.put_raw_object(&key, "image/png", &png_bytes).await {
+    let s3_uri = match seaweed.put_raw_object(&key, &img.content_type, &png_bytes).await {
         Ok(u) => u,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     };
@@ -658,10 +631,18 @@ async fn generate_cover(
         .pg
         .append_audit_chain(
             run.tenant_id,
-            "muse2api",
+            &img.provider_id,
             "cover_generated",
             run.article.as_ref().map(|a| a.id).unwrap_or(run.id),
-            serde_json::json!({ "s3_uri": s3_uri, "bytes": png_bytes.len(), "size": size }),
+            serde_json::json!({
+                "s3_uri": s3_uri,
+                "bytes": png_bytes.len(),
+                "size": size,
+                "provider_id": img.provider_id,
+                "model": img.model,
+                "latency_ms": img.latency_ms,
+                "pricing_unknown": img.pricing_unknown,
+            }),
         )
         .await;
     (
@@ -671,6 +652,9 @@ async fn generate_cover(
             "run_id": run_id,
             "s3_uri": s3_uri,
             "bytes": png_bytes.len(),
+            "provider_id": img.provider_id,
+            "model": img.model,
+            "latency_ms": img.latency_ms,
             "preview_url": format!("/api/v1/runs/{run_id}/cover")
         })),
     )
@@ -739,8 +723,8 @@ async fn architecture_manifest() -> impl IntoResponse {
 
 #[utoipa::path(get, path = "/api/v1/health", responses((status = 200, body = HealthDto)))]
 async fn health(State(st): State<GatewayState>) -> Json<HealthDto> {
-    let ds_ok = st.deepseek.read().await.is_some();
-    let muse_ok = st.muse.read().await.is_some();
+    let ds_ok = st.router.has_ready_provider(ModelRole::Assist).await;
+    let muse_ok = st.router.has_ready_provider(ModelRole::Image).await;
     Json(HealthDto {
         ok: true,
         service: "intel-gateway".into(),
@@ -907,8 +891,8 @@ async fn get_run_trace(State(st): State<GatewayState>, Path(run_id): Path<Uuid>)
             }),
         );
         obj.insert("nats".into(), nats_info);
-        let ds_ok = st.deepseek.read().await.is_some();
-        let muse_ok = st.muse.read().await.is_some();
+        let ds_ok = st.router.has_ready_provider(ModelRole::Assist).await;
+        let muse_ok = st.router.has_ready_provider(ModelRole::Image).await;
         obj.insert(
             "gateway".into(),
             serde_json::json!({
@@ -1097,13 +1081,14 @@ async fn assistant_chat(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     let pg = st.pg.clone();
+    let router = st.router.clone();
     let ds = st.deepseek.read().await.clone();
 
     tokio::spawn(async move {
-        let Some(deepseek) = ds else {
-            let _ = tx.send(Event::default().event("error").data(serde_json::json!({ "error": "intel-gateway 未配置 DEEPSEEK_API_KEY" }).to_string()));
+        if !router.has_ready_provider(ModelRole::Assist).await {
+            let _ = tx.send(Event::default().event("error").data(serde_json::json!({ "error": "intel-gateway 未配置可用对话供应商" }).to_string()));
             return;
-        };
+        }
 
         let ov = pg.fetch_full_dashboard_overview(default_tenant_id()).await.unwrap_or_default();
         let active_run = body
@@ -1114,6 +1099,7 @@ async fn assistant_chat(
         let mut added_sources = 0usize;
         let mut fresh_block = String::new();
         if body.search_web
+            && let Some(deepseek) = &ds
             && let Ok(hits) = deepseek.search(&body.message, 4).await
         {
             added_sources = hits.len();
@@ -1173,9 +1159,10 @@ async fn assistant_chat(
         let cb = move |delta: String| {
             let _ = tx_delta.send(Event::default().event("delta").data(serde_json::json!({ "delta": delta }).to_string()));
         };
-        match deepseek
+        match router
             .complete_stream(
                 LlmRequest {
+                    role: ModelRole::Assist,
                     static_system_prefix: ASSISTANT_SYSTEM_PREFIX.into(),
                     user_prompt: prompt,
                     temperature: 0.6,
@@ -1189,6 +1176,11 @@ async fn assistant_chat(
             Ok(resp) => {
                 let _ = tx.send(Event::default().event("done").data(serde_json::json!({
                     "added_sources": added_sources,
+                    "provider_id": resp.provider_id,
+                    "model": resp.model,
+                    "latency_ms": resp.latency_ms,
+                    "used_fallback": resp.used_fallback,
+                    "pricing_unknown": resp.pricing_unknown,
                     "input_tokens": resp.input_tokens,
                     "output_tokens": resp.output_tokens,
                     "cost_usd": resp.cost_usd,
@@ -1269,19 +1261,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pg = Arc::new(PostgresStore::connect_from_env().await?);
     let seaweed = SeaweedFsStore::from_env().ok().map(Arc::new);
     let ch = ClickHouseClient::from_env().ok().map(Arc::new);
-    let deepseek = Arc::new(tokio::sync::RwLock::new(DeepSeekClient::from_env().ok().map(Arc::new)));
-    let muse = Arc::new(tokio::sync::RwLock::new(
-        match (
-            settings::read_env_value("MUSE2API_BASE_URL"),
-            settings::read_env_value("MUSE2API_API_KEY"),
-        ) {
-            (Some(base_url), Some(api_key)) => Some(Muse2ApiConfig {
-                base_url,
-                api_key,
-                model: settings::read_env_value("MUSE2API_MODEL").unwrap_or_else(|| "muse-image".into()),
-            }),
-            _ => None,
-        },
+    let router = ModelRouter::from_env();
+    let nats = match NatsBus::connect_from_env().await {
+        Ok(bus) => {
+            router.spawn_hot_reload_watcher(bus.clone());
+            Some(bus)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "intel-gateway NATS connect failed; config broadcast disabled");
+            None
+        }
+    };
+    let deepseek = Arc::new(tokio::sync::RwLock::new(
+        router
+            .active_provider_spec("deepseek")
+            .await
+            .and_then(|(spec, key)| {
+                let m = spec
+                    .models
+                    .iter()
+                    .find(|m| m.enabled && m.purpose == "chat")
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "deepseek-chat".into());
+                DeepSeekClient::from_parts(spec.base_url, key, m, "deepseek-chat".into())
+                    .ok()
+                    .map(Arc::new)
+            })
+            .or_else(|| DeepSeekClient::from_env().ok().map(Arc::new)),
     ));
     let orchestrator_grpc_url = std::env::var("ORCHESTRATOR_GRPC_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:50052".into());
@@ -1295,8 +1301,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pg,
         seaweed,
         ch,
+        nats,
+        router,
         deepseek,
-        muse,
         http,
         nats_monitor_url,
         orchestrator_grpc_url,
@@ -1308,6 +1315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/settings/test", post(test_settings))
         .route("/api/v1/settings/providers", put(save_provider_handler).delete(delete_provider_handler))
         .route("/api/v1/settings/providers/probe", post(probe_provider_handler))
+        .route("/api/v1/settings/roles", get(get_roles_handler).put(update_roles_handler))
         .route("/openapi.json", get(openapi_json))
         .route("/api/v1/architecture/manifest", get(architecture_manifest))
         .route("/api/v1/snapshots/{snapshot_id}/preview", get(preview_snapshot))

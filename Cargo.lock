@@ -1329,6 +1329,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "infra-model-router"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "infra-nats",
+ "ports",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "infra-nats"
 version = "0.1.0"
 dependencies = [
@@ -1393,7 +1409,7 @@ dependencies = [
  "domain-core",
  "futures-util",
  "infra-clickhouse",
- "infra-deepseek",
+ "infra-model-router",
  "infra-nats",
  "infra-postgres",
  "infra-seaweedfs",
@@ -1416,6 +1432,8 @@ dependencies = [
  "domain-core",
  "infra-clickhouse",
  "infra-deepseek",
+ "infra-model-router",
+ "infra-nats",
  "infra-postgres",
  "infra-seaweedfs",
  "obs-telemetry",
@@ -1442,6 +1460,7 @@ dependencies = [
  "contracts-proto",
  "domain-core",
  "infra-deepseek",
+ "infra-model-router",
  "infra-nats",
  "infra-postgres",
  "infra-seaweedfs",
@@ -1461,7 +1480,7 @@ dependencies = [
  "chrono",
  "contracts-proto",
  "domain-core",
- "infra-deepseek",
+ "infra-model-router",
  "infra-nats",
  "infra-postgres",
  "infra-wechat",

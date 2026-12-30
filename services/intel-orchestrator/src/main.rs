@@ -10,11 +10,11 @@ use domain_core::{
     audit_article_citations, AgentCheckpoint, ArticleDraft, FrozenEvidenceBundle, NumberedEvidence,
     SourceAuthorityTier, Topic, WorkflowRun,
 };
-use infra_deepseek::DeepSeekClient;
+use infra_model_router::ModelRouter;
 use infra_nats::NatsBus;
 use infra_postgres::PostgresStore;
 use infra_wechat::WeChatDraftPublisher;
-use ports::{KnowledgeStorePort, LlmPort, LlmRequest, PublisherPort};
+use ports::{KnowledgeStorePort, LlmPort, LlmRequest, ModelRole, PublisherPort};
 use shared_kernel::{sha256_hex, ApprovalAuthority, BudgetPolicy, BudgetUsage};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -35,7 +35,7 @@ const WRITER_PREFIX: &str = r#"你是云说情报首席专栏主笔。只能基�
 struct OrchestratorSvc {
     pg: Arc<PostgresStore>,
     nats: Arc<NatsBus>,
-    deepseek: Arc<DeepSeekClient>,
+    router: Arc<ModelRouter>,
     authority: Arc<ApprovalAuthority>,
     wechat: Option<Arc<WeChatDraftPublisher>>,
     ingestor_url: String,
@@ -131,7 +131,7 @@ impl OrchestratorService for OrchestratorSvc {
         let handle = Arc::new(OrchestratorHandle {
             pg: self.pg.clone(),
             nats: self.nats.clone(),
-            deepseek: self.deepseek.clone(),
+            router: self.router.clone(),
             ingestor_url: self.ingestor_url.clone(),
             tx: self.tx.clone(),
             seq: Arc::new(AtomicU64::new(self.seq.fetch_add(10000, Ordering::Relaxed))),
@@ -216,7 +216,7 @@ impl OrchestratorService for OrchestratorSvc {
         let handle = Arc::new(OrchestratorHandle {
             pg: self.pg.clone(),
             nats: self.nats.clone(),
-            deepseek: self.deepseek.clone(),
+            router: self.router.clone(),
             ingestor_url: self.ingestor_url.clone(),
             tx: self.tx.clone(),
             seq: Arc::new(AtomicU64::new(self.seq.fetch_add(10000, Ordering::Relaxed))),
@@ -344,7 +344,7 @@ impl OrchestratorService for OrchestratorSvc {
 struct OrchestratorHandle {
     pg: Arc<PostgresStore>,
     nats: Arc<NatsBus>,
-    deepseek: Arc<DeepSeekClient>,
+    router: Arc<ModelRouter>,
     ingestor_url: String,
     tx: broadcast::Sender<AgUiEventFrame>,
     seq: Arc<AtomicU64>,
@@ -559,9 +559,10 @@ async fn draft_and_audit(
     };
 
     let llm_resp = h
-        .deepseek
+        .router
         .complete_stream(
             LlmRequest {
+                role: ModelRole::Draft,
                 static_system_prefix: WRITER_PREFIX.into(),
                 user_prompt: prompt,
                 temperature: if editorial_feedback.is_some() { 0.78 } else { 0.65 },
@@ -572,6 +573,14 @@ async fn draft_and_audit(
         )
         .await
         .map_err(|e| e.to_string())?;
+    tracing::info!(
+        provider_id = %llm_resp.provider_id,
+        model = %llm_resp.model,
+        latency_ms = llm_resp.latency_ms,
+        used_fallback = llm_resp.used_fallback,
+        pricing_unknown = llm_resp.pricing_unknown,
+        "orchestrator drafted article via model router"
+    );
 
     run.usage.input_tokens += llm_resp.input_tokens;
     run.usage.cached_input_tokens += llm_resp.cached_input_tokens;
@@ -620,7 +629,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     obs_telemetry::init_json_tracing("intel-orchestrator");
     let pg = Arc::new(PostgresStore::connect_from_env().await?);
     let nats = Arc::new(NatsBus::connect_from_env().await?);
-    let deepseek = Arc::new(DeepSeekClient::from_env()?);
+    let router = Arc::new(ModelRouter::from_env());
+    router.spawn_hot_reload_watcher((*nats).clone());
     let authority = Arc::new(ApprovalAuthority::from_env_or_file(Path::new(".secrets/ed25519.key"))?);
     let wechat = match WeChatDraftPublisher::from_env(authority.clone()) {
         Ok(w) => {
@@ -643,7 +653,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(OrchestratorServiceServer::new(OrchestratorSvc {
             pg,
             nats,
-            deepseek,
+            router,
             authority,
             wechat,
             ingestor_url,

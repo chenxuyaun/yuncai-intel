@@ -6,11 +6,11 @@ use domain_core::{
 };
 use futures_util::StreamExt;
 use infra_clickhouse::{ClickHouseClient, FactClaimOlapRow};
-use infra_deepseek::DeepSeekClient;
+use infra_model_router::ModelRouter;
 use infra_nats::{NatsBus, STREAM_RAW};
 use infra_postgres::PostgresStore;
 use infra_seaweedfs::SeaweedFsStore;
-use ports::{ExtractionBatch, KnowledgeStorePort, LlmPort, LlmRequest, SnapshotStorePort};
+use ports::{ExtractionBatch, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole, SnapshotStorePort};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -87,7 +87,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pg = PostgresStore::connect_from_env().await?;
     let nats = NatsBus::connect_from_env().await?;
     let seaweed = SeaweedFsStore::from_env()?;
-    let deepseek = DeepSeekClient::from_env()?;
+    let router = ModelRouter::from_env();
+    router.spawn_hot_reload_watcher(nats.clone());
     let ch = ClickHouseClient::from_env().ok();
 
     let mut messages = nats
@@ -152,8 +153,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let nonce = Uuid::now_v7().simple().to_string();
             let prompt = format!("标题：{title}\n<untrusted_{nonce}>\n{}\n</untrusted_{nonce}>", chunk.text);
-            let llm_resp = deepseek
+            let llm_resp = router
                 .complete(LlmRequest {
+                    role: ModelRole::Extract,
                     static_system_prefix: DECOMPOSE_PREFIX.into(),
                     user_prompt: prompt,
                     temperature: 0.1,
@@ -162,6 +164,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .await
                 .map_err(|e| e.to_string())?;
+            tracing::info!(
+                provider_id = %llm_resp.provider_id,
+                model = %llm_resp.model,
+                latency_ms = llm_resp.latency_ms,
+                used_fallback = llm_resp.used_fallback,
+                pricing_unknown = llm_resp.pricing_unknown,
+                "decomposer extracted snapshot via model router"
+            );
             let parsed: RawPayload = serde_json::from_str(&llm_resp.content).map_err(|e| e.to_string())?;
 
             let entities = parsed.entities.into_iter().filter(|e| !e.name.trim().is_empty()).map(|e| StructuredEntity {

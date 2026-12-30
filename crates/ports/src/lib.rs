@@ -34,8 +34,31 @@ pub struct FetchedDocument {
     pub provider: String,
 }
 
+/// Capability role for model routing, replacing `prefer_pro: bool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRole {
+    /// High-throughput structured extraction (`intel-decomposer`).
+    Extract,
+    /// Streaming long-form drafting (`intel-orchestrator`).
+    Draft,
+    /// Claim verification / contradiction checking.
+    Verify,
+    /// Gateway interactive assistant / derivative rewrites.
+    Assist,
+    /// Cover & illustration generation (`ImageGenPort`).
+    Image,
+}
+
+impl Default for ModelRole {
+    fn default() -> Self {
+        Self::Assist
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmRequest {
+    pub role: ModelRole,
     pub static_system_prefix: String,
     pub user_prompt: String,
     pub temperature: f32,
@@ -46,11 +69,38 @@ pub struct LlmRequest {
 #[derive(Debug, Clone)]
 pub struct LlmResponse {
     pub content: String,
+    pub provider_id: String,
     pub model: String,
+    pub latency_ms: u64,
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
+    pub pricing_unknown: bool,
+    pub used_fallback: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageGenRequest {
+    pub prompt: String,
+    pub size: String,
+    pub style_hint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageGenResult {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub provider_id: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub estimated_cost_usd: f64,
+    pub pricing_unknown: bool,
+}
+
+#[async_trait]
+pub trait ImageGenPort: Send + Sync {
+    async fn generate(&self, req: ImageGenRequest) -> Result<ImageGenResult, PortError>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

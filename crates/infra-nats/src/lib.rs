@@ -13,11 +13,14 @@ pub const STREAM_RAW: &str = "STREAM_RAW";
 pub const STREAM_KNOWLEDGE: &str = "STREAM_KNOWLEDGE";
 pub const STREAM_AGUI: &str = "STREAM_AGUI";
 pub const STREAM_DLQ: &str = "STREAM_DLQ";
+/// Core NATS pub/sub subject (ephemeral, no secret payloads) for live model config reload.
+pub const SUBJECT_MODELS_CONFIG_UPDATED: &str = "intel.config.models.updated.v1";
 
 /// Real NATS JetStream bus with durable streams, `Nats-Msg-Id` deduplication,
-/// Pull consumers, and explicit DLQ routing after `MaxDeliver = 5`.
+/// Pull consumers, explicit DLQ routing after `MaxDeliver = 5`, and core pub/sub helpers.
 #[derive(Clone)]
 pub struct NatsBus {
+    client: async_nats::Client,
     js: JetStreamContext,
 }
 
@@ -26,10 +29,38 @@ impl NatsBus {
         let client = async_nats::connect(nats_url)
             .await
             .map_err(|e| PortError::Upstream(format!("连接 NATS 失败：{e}")))?;
-        let js = jetstream::new(client);
-        let bus = Self { js };
+        let js = jetstream::new(client.clone());
+        let bus = Self { client, js };
         bus.ensure_streams().await?;
         Ok(bus)
+    }
+
+    pub fn client(&self) -> &async_nats::Client {
+        &self.client
+    }
+
+    pub async fn publish_core_json(
+        &self,
+        subject: &str,
+        payload_json: &serde_json::Value,
+    ) -> Result<(), PortError> {
+        let bytes = serde_json::to_vec(payload_json).map_err(|e| PortError::Upstream(e.to_string()))?;
+        self.client
+            .publish(subject.to_string(), bytes.into())
+            .await
+            .map_err(|e| PortError::Upstream(format!("NATS core publish {subject} 失败：{e}")))?;
+        let _ = self.client.flush().await;
+        Ok(())
+    }
+
+    pub async fn subscribe_core(
+        &self,
+        subject: &str,
+    ) -> Result<async_nats::Subscriber, PortError> {
+        self.client
+            .subscribe(subject.to_string())
+            .await
+            .map_err(|e| PortError::Upstream(format!("NATS core subscribe {subject} 失败：{e}")))
     }
 
     pub async fn connect_from_env() -> Result<Self, PortError> {

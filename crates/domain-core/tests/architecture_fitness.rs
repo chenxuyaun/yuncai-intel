@@ -18,6 +18,7 @@ fn domain_core_has_zero_io_dependencies() {
         "infra-nats",
         "infra-seaweedfs",
         "infra-deepseek",
+        "infra-model-router",
         "infra-wechat",
         "infra-clickhouse",
         "infra-ssrf",

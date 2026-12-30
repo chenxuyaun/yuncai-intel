@@ -14,11 +14,11 @@ Distributed Rust DDD intelligence & grounded publishing platform with a live Swi
 | NATS JetStream | `127.0.0.1:4222` / `8222` | `STREAM_RAW`, `STREAM_KNOWLEDGE`, `STREAM_AGUI`, `STREAM_DLQ` + monitor `/jsz` |
 | SeaweedFS S3 | `127.0.0.1:8333` / `9333` | Bronze content-addressed `.zst` raw snapshot storage (`intel-bronze`) |
 
-## Workspace Layout (16 Crates)
+## Workspace Layout (17 Crates)
 
 - **Services (4)**: `intel-gateway`, `intel-orchestrator`, `intel-ingestor`, `intel-decomposer`
 - **Core & Contracts (4)**: `domain-core` (zero I/O), `shared-kernel`, `ports`, `contracts-proto` (`protox` pure-Rust compilation)
-- **Adapters & Telemetry (8)**: `infra-postgres`, `infra-nats`, `infra-seaweedfs`, `infra-deepseek`, `infra-wechat`, `infra-clickhouse` (optional), `infra-ssrf`, `obs-telemetry`
+- **Adapters & Telemetry (9)**: `infra-postgres`, `infra-nats`, `infra-seaweedfs`, `infra-deepseek`, `infra-model-router`, `infra-wechat`, `infra-clickhouse` (optional), `infra-ssrf`, `obs-telemetry`
 
 ## Hard Invariants
 
@@ -28,3 +28,7 @@ Distributed Rust DDD intelligence & grounded publishing platform with a live Swi
 4. **Transactional Outbox + append-only audit chain**: domain rows and outbox events commit in one transaction; edits, approvals, rejections, and draft pushes chain via `prev_entry_hash → entry_hash`.
 5. **Server-side redaction**: `intel-gateway` scrubs URL secrets, auth headers/cookies, API keys, DSN passwords, and metadata IPs before returning inspector payloads.
 6. **Honest runtime states**: UI distinguishes `LIVE`, `DORMANT` (ClickHouse adapter, multi-tenant RLS), and `PLANNED` (OTLP Collector, `rmcp` SDK) and never fabricates metrics.
+
+## Architecture Decision Records
+
+- [ADR-001：模型中心与跨服务热路由架构](docs/model-center-adr.md)（Implemented P0+P1 — 能力角色路由、目录/密钥分离、`infra-model-router` 与 NATS 热重载契约）

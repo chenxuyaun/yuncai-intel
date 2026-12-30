@@ -6,6 +6,7 @@ use contracts_proto::intel::v1::{
 };
 use domain_core::{canonicalize_url, RawSnapshot, SourceAuthorityTier, Topic};
 use infra_deepseek::DeepSeekClient;
+use infra_model_router::ModelRouter;
 use infra_nats::NatsBus;
 use infra_postgres::PostgresStore;
 use infra_seaweedfs::SeaweedFsStore;
@@ -19,9 +20,32 @@ use tonic::{transport::Server, Request, Response, Status};
 use uuid::Uuid;
 
 struct IngestorSvc {
-    deepseek: Arc<DeepSeekClient>,
+    router: ModelRouter,
+    fallback_deepseek: Option<Arc<DeepSeekClient>>,
     seaweed: Arc<SeaweedFsStore>,
     pg: Arc<PostgresStore>,
+}
+
+impl IngestorSvc {
+    async fn current_search_client(&self) -> Result<Arc<DeepSeekClient>, Status> {
+        if let Some((spec, key)) = self.router.active_provider_spec("deepseek").await
+            && let Ok(c) = DeepSeekClient::from_parts(
+                spec.base_url,
+                key,
+                spec.models
+                    .iter()
+                    .find(|m| m.enabled && m.purpose == "chat")
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "deepseek-chat".into()),
+                "deepseek-chat".into(),
+            )
+        {
+            return Ok(Arc::new(c));
+        }
+        self.fallback_deepseek
+            .clone()
+            .ok_or_else(|| Status::unavailable("未配置可用 DeepSeek Search/Fetch 凭证"))
+    }
 }
 
 #[tonic::async_trait]
@@ -47,8 +71,8 @@ impl IngestionService for IngestorSvc {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
-        let hits = self
-            .deepseek
+        let search_client = self.current_search_client().await?;
+        let hits = search_client
             .search(&req.query, req.max_sources.clamp(1, 20) as usize)
             .await
             .map_err(|e| Status::unavailable(e.to_string()))?;
@@ -121,8 +145,8 @@ impl IngestionService for IngestorSvc {
             .map_err(|e| Status::invalid_argument(format!("tenant_id 无效：{e}")))?;
         let topic_id = Uuid::parse_str(&req.topic_id)
             .map_err(|e| Status::invalid_argument(format!("topic_id 无效：{e}")))?;
-        let fetched = self
-            .deepseek
+        let fetch_client = self.current_search_client().await?;
+        let fetched = fetch_client
             .fetch(&req.url)
             .await
             .map_err(|e| Status::permission_denied(e.to_string()))?;
@@ -198,11 +222,13 @@ async fn run_outbox_relay(pg: Arc<PostgresStore>, nats: Arc<NatsBus>) {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     obs_telemetry::init_json_tracing("intel-ingestor");
-    let deepseek = Arc::new(DeepSeekClient::from_env()?);
+    let fallback_deepseek = DeepSeekClient::from_env().ok().map(Arc::new);
+    let router = ModelRouter::from_env();
     let seaweed = Arc::new(SeaweedFsStore::from_env()?);
     seaweed.ensure_bucket().await?;
     let pg = Arc::new(PostgresStore::connect_from_env().await?);
     let nats = Arc::new(NatsBus::connect_from_env().await?);
+    router.spawn_hot_reload_watcher((*nats).clone());
 
     tokio::spawn(run_outbox_relay(pg.clone(), nats));
 
@@ -212,7 +238,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(%addr, "intel-ingestor gRPC server starting");
     Server::builder()
         .add_service(IngestionServiceServer::new(IngestorSvc {
-            deepseek,
+            router,
+            fallback_deepseek,
             seaweed,
             pg,
         }))

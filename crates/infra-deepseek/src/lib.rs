@@ -44,29 +44,34 @@ pub struct DeepSeekClient {
 }
 
 impl DeepSeekClient {
+    pub fn from_parts(api_base: String, api_key: String, model_flash: String, model_pro: String) -> Result<Self, PortError> {
+        if api_key.trim().is_empty() {
+            return Err(PortError::MissingConfig("DEEPSEEK_API_KEY 不能为空".into()));
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| PortError::Upstream(e.to_string()))?;
+        Ok(Self {
+            api_base: api_base.trim().trim_end_matches('/').to_string(),
+            api_key: api_key.trim().to_string(),
+            model_flash,
+            model_pro,
+            http,
+            limiter: Arc::new(QpsLimiter::new(4.5)),
+        })
+    }
+
     pub fn from_env() -> Result<Self, PortError> {
         let api_key = std::env::var("DEEPSEEK_API_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| PortError::MissingConfig("必须配置环境变量 DEEPSEEK_API_KEY".into()))?;
         let api_base = std::env::var("DEEPSEEK_API_BASE")
-            .unwrap_or_else(|_| "https://api.deepseek.com".into())
-            .trim_end_matches('/')
-            .to_string();
+            .unwrap_or_else(|_| "https://api.deepseek.com".into());
         let model_flash = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| "deepseek-chat".into());
         let model_pro = std::env::var("DEEPSEEK_PRO_MODEL").unwrap_or_else(|_| model_flash.clone());
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|e| PortError::Upstream(e.to_string()))?;
-        Ok(Self {
-            api_base,
-            api_key,
-            model_flash,
-            model_pro,
-            http,
-            limiter: Arc::new(QpsLimiter::new(4.5)),
-        })
+        Self::from_parts(api_base, api_key, model_flash, model_pro)
     }
 
     async fn post_with_backoff(&self, url: &str, body: &Value) -> Result<reqwest::Response, PortError> {
@@ -213,6 +218,7 @@ impl LlmPort for DeepSeekClient {
             payload["response_format"] = json!({ "type": "json_object" });
         }
         let url = format!("{}/v1/chat/completions", self.api_base);
+        let t0 = Instant::now();
         let data: Value = self
             .post_with_backoff(&url, &payload)
             .await?
@@ -227,11 +233,15 @@ impl LlmPort for DeepSeekClient {
         let cost_usd = (uncached as f64 * 0.15 + cached_input_tokens as f64 * 0.003 + output_tokens as f64 * 0.60) / 1_000_000.0;
         Ok(LlmResponse {
             content,
+            provider_id: "prov-deepseek".into(),
             model: model.clone(),
+            latency_ms: t0.elapsed().as_millis() as u64,
             input_tokens,
             cached_input_tokens,
             output_tokens,
             cost_usd,
+            pricing_unknown: false,
+            used_fallback: false,
         })
     }
 
@@ -252,6 +262,7 @@ impl LlmPort for DeepSeekClient {
             ]
         });
         let url = format!("{}/v1/chat/completions", self.api_base);
+        let t0 = Instant::now();
         let resp = self.post_with_backoff(&url, &payload).await?;
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
@@ -284,11 +295,15 @@ impl LlmPort for DeepSeekClient {
         let cost_usd = (uncached as f64 * 0.15 + cached_input_tokens as f64 * 0.003 + output_tokens as f64 * 0.60) / 1_000_000.0;
         Ok(LlmResponse {
             content: full,
+            provider_id: "prov-deepseek".into(),
             model: model.clone(),
+            latency_ms: t0.elapsed().as_millis() as u64,
             input_tokens,
             cached_input_tokens,
             output_tokens,
             cost_usd,
+            pricing_unknown: false,
+            used_fallback: false,
         })
     }
 }
