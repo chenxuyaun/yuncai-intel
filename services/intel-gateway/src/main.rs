@@ -725,10 +725,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let web_dist = PathBuf::from("web/dist");
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
+    let no_cache_html = axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+        let mut resp = next.run(req).await;
+        let is_html = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/html"));
+        if is_html {
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+            );
+        }
+        resp
+    });
     let app = if web_dist.join("index.html").exists() {
         api.fallback_service(
             ServeDir::new(&web_dist).not_found_service(ServeFile::new(web_dist.join("index.html"))),
         )
+        .layer(no_cache_html)
         .layer(cors)
     } else {
         api.layer(cors)

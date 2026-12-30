@@ -359,12 +359,17 @@ export function NodeInspector({
                         <code className="insp-mono-wrap">{s.s3_bronze_uri}</code>
                         <div className="insp-row-between">
                           <span className="insp-muted">内容寻址 · Zstd · {fmtTime(s.fetched_at)}</span>
-                          <button type="button" className="link-btn" onClick={() => void toggleSnapPreview(s.id)}>
+                          <button
+                            type="button"
+                            className={`tool-btn ${previewSnapId === s.id ? 'active' : ''}`}
+                            style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
+                            onClick={() => void toggleSnapPreview(s.id)}
+                          >
                             {previewSnapId === s.id ? '收起预览' : '预览原文'}
                           </button>
                         </div>
                         {previewSnapId === s.id && (
-                          <div className="insp-article" style={{ maxHeight: 200 }}>
+                          <div className="insp-article" style={{ maxHeight: 240, flexShrink: 0 }}>
                             {previewLoading
                               ? '受限解压并脱敏中（上限 256 KB）…'
                               : previewData
