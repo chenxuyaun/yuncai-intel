@@ -56,14 +56,21 @@ impl WeChatDraftPublisher {
         })
     }
 
-    async fn ensure_default_thumb_media_id(&self, access_token: &str) -> Result<String, PortError> {
-        let mut guard = self.thumb_cache.lock().await;
-        if let Some(id) = guard.as_ref() {
-            return Ok(id.clone());
+    pub fn detect_image_meta(bytes: &[u8]) -> (&'static str, &'static str) {
+        if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            ("image/jpeg", "jpg")
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            ("image/webp", "webp")
+        } else {
+            ("image/png", "png")
         }
-        let part = Part::bytes(DEFAULT_COVER_PNG.to_vec())
-            .file_name("yuncai_default_cover.png")
-            .mime_str("image/png")
+    }
+
+    async fn upload_thumb_bytes(&self, access_token: &str, bytes: &[u8], base_name: &str) -> Result<String, PortError> {
+        let (mime, ext) = Self::detect_image_meta(bytes);
+        let part = Part::bytes(bytes.to_vec())
+            .file_name(format!("{base_name}.{ext}"))
+            .mime_str(mime)
             .map_err(|e| PortError::Upstream(e.to_string()))?;
         let form = Form::new().part("media", part);
         let resp: serde_json::Value = self
@@ -73,21 +80,30 @@ impl WeChatDraftPublisher {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| PortError::Upstream(format!("微信上传默认封面失败：{e}")))?
+            .map_err(|e| PortError::Upstream(format!("微信上传封面失败：{e}")))?
             .json()
             .await
             .map_err(|e| PortError::Upstream(format!("微信封面上传 JSON 解析失败：{e}")))?;
-        let media_id = resp
-            .get("media_id")
+        resp.get("media_id")
             .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
             .ok_or_else(|| {
                 PortError::Upstream(format!(
-                    "微信默认封面未返回 media_id（errcode: {} / {}）",
+                    "微信封面未返回 media_id（errcode: {} / {}）",
                     resp.get("errcode").and_then(|v| v.as_i64()).unwrap_or(-1),
                     resp.get("errmsg").and_then(|v| v.as_str()).unwrap_or("unknown")
                 ))
-            })?
-            .to_string();
+            })
+    }
+
+    async fn ensure_default_thumb_media_id(&self, access_token: &str) -> Result<String, PortError> {
+        let mut guard = self.thumb_cache.lock().await;
+        if let Some(id) = guard.as_ref() {
+            return Ok(id.clone());
+        }
+        let media_id = self
+            .upload_thumb_bytes(access_token, DEFAULT_COVER_PNG, "yuncai_default_cover")
+            .await?;
         *guard = Some(media_id.clone());
         Ok(media_id)
     }
@@ -298,12 +314,36 @@ impl PublisherPort for WeChatDraftPublisher {
         article_sha256: &str,
         approval: &HumanApprovalToken,
     ) -> Result<DraftReceipt, PortError> {
+        self.push_wechat_draft_with_cover(title, author, markdown, article_sha256, approval, None)
+            .await
+    }
+
+    async fn push_wechat_draft_with_cover(
+        &self,
+        title: &str,
+        author: &str,
+        markdown: &str,
+        article_sha256: &str,
+        approval: &HumanApprovalToken,
+        cover_bytes: Option<&[u8]>,
+    ) -> Result<DraftReceipt, PortError> {
         self.authority
             .verify_token(approval, article_sha256)
             .map_err(|e| PortError::SecurityBlocked(e.to_string()))?;
 
         let access_token = self.get_token_single_flight().await?;
-        let thumb_media_id = self.ensure_default_thumb_media_id(&access_token).await?;
+        let (thumb_media_id, cover_source) = match cover_bytes.filter(|b| !b.is_empty()) {
+            Some(bytes) => {
+                let id = self
+                    .upload_thumb_bytes(&access_token, bytes, "yuncai_custom_cover")
+                    .await?;
+                (id, "custom_seaweedfs")
+            }
+            None => {
+                let id = self.ensure_default_thumb_media_id(&access_token).await?;
+                (id, "default_geometric")
+            }
+        };
         let (html, uploaded_images) = self.compile_inline_html(&access_token, markdown).await?;
         let safe_title: String = title.chars().take(60).collect();
         let safe_author = Self::truncate_utf8_bytes(author, 16);
@@ -355,6 +395,7 @@ impl PublisherPort for WeChatDraftPublisher {
             media_id: media_id.to_string(),
             mode: "live_wechat_draft_add".into(),
             uploaded_images,
+            cover_source: Some(cover_source.into()),
         })
     }
 }
@@ -380,5 +421,12 @@ mod tests {
         assert!(tbl.contains("<table"));
         assert!(tbl.contains("<strong"));
         assert!(tbl.contains("<code"));
+    }
+
+    #[test]
+    fn detects_cover_image_mime_from_magic_bytes() {
+        assert_eq!(WeChatDraftPublisher::detect_image_meta(&[0xFF, 0xD8, 0xFF, 0xE0]), ("image/jpeg", "jpg"));
+        assert_eq!(WeChatDraftPublisher::detect_image_meta(b"RIFF\x00\x00\x00\x00WEBP"), ("image/webp", "webp"));
+        assert_eq!(WeChatDraftPublisher::detect_image_meta(&[0x89, 0x50, 0x4E, 0x47]), ("image/png", "png"));
     }
 }

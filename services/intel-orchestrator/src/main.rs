@@ -13,6 +13,7 @@ use domain_core::{
 use infra_model_router::ModelRouter;
 use infra_nats::NatsBus;
 use infra_postgres::PostgresStore;
+use infra_seaweedfs::SeaweedFsStore;
 use infra_wechat::WeChatDraftPublisher;
 use ports::{KnowledgeStorePort, LlmPort, LlmRequest, ModelRole, PublisherPort};
 use shared_kernel::{sha256_hex, ApprovalAuthority, BudgetPolicy, BudgetUsage};
@@ -37,6 +38,7 @@ struct OrchestratorSvc {
     nats: Arc<NatsBus>,
     router: Arc<ModelRouter>,
     authority: Arc<ApprovalAuthority>,
+    seaweed: Option<Arc<SeaweedFsStore>>,
     wechat: Option<Arc<WeChatDraftPublisher>>,
     ingestor_url: String,
     tx: broadcast::Sender<AgUiEventFrame>,
@@ -298,8 +300,28 @@ impl OrchestratorService for OrchestratorSvc {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
+        let custom_cover = if let Some(s3) = &self.seaweed {
+            let key = format!("{}/covers/{}.png", run.tenant_id, run.id);
+            match s3.get_raw_object(&key).await {
+                Ok(bytes) if !bytes.is_empty() => {
+                    tracing::info!(run_id = %run.id, bytes = bytes.len(), "loaded custom cover from SeaweedFS for WeChat draft");
+                    Some(bytes)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let receipt = wechat
-            .push_wechat_draft_only(&article.title, "云说", &article.markdown, &article.article_sha256, &token)
+            .push_wechat_draft_with_cover(
+                &article.title,
+                "云说",
+                &article.markdown,
+                &article.article_sha256,
+                &token,
+                custom_cover.as_deref(),
+            )
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         let audit = self
@@ -309,7 +331,11 @@ impl OrchestratorService for OrchestratorSvc {
                 "intel-orchestrator",
                 "wechat_draft_add_only",
                 article.id,
-                serde_json::json!({ "media_id": receipt.media_id, "uploaded_images": receipt.uploaded_images }),
+                serde_json::json!({
+                    "media_id": receipt.media_id,
+                    "uploaded_images": receipt.uploaded_images,
+                    "cover_source": receipt.cover_source,
+                }),
             )
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
@@ -645,6 +671,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let router = Arc::new(ModelRouter::from_env());
     router.spawn_hot_reload_watcher((*nats).clone());
     let authority = Arc::new(ApprovalAuthority::from_env_or_file(Path::new(".secrets/ed25519.key"))?);
+    let seaweed = SeaweedFsStore::from_env().ok().map(Arc::new);
     let wechat = match WeChatDraftPublisher::from_env(authority.clone()) {
         Ok(w) => {
             tracing::info!("WeChat draft-only adapter enabled");
@@ -668,6 +695,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             nats,
             router,
             authority,
+            seaweed,
             wechat,
             ingestor_url,
             tx,

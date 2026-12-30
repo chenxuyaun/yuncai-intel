@@ -672,12 +672,21 @@ async fn get_cover(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> 
     };
     let key = format!("{}/covers/{run_id}.png", default_tenant_id());
     match seaweed.get_raw_object(&key).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "image/png")],
-            bytes,
-        )
-            .into_response(),
+        Ok(bytes) => {
+            let ct = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                "image/jpeg"
+            } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                "image/webp"
+            } else {
+                "image/png"
+            };
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, ct)],
+                bytes,
+            )
+                .into_response()
+        }
         Err(_) => (StatusCode::NOT_FOUND, "cover not generated").into_response(),
     }
 }

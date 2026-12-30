@@ -109,6 +109,8 @@ pub struct DraftReceipt {
     pub media_id: String,
     pub mode: String,
     pub uploaded_images: usize,
+    #[serde(default)]
+    pub cover_source: Option<String>,
 }
 
 #[async_trait]
@@ -149,6 +151,21 @@ pub trait PublisherPort: Send + Sync {
         article_sha256: &str,
         approval: &HumanApprovalToken,
     ) -> Result<DraftReceipt, PortError>;
+
+    /// Draft-only push that uploads a custom generated cover image when supplied,
+    /// falling back to the cached default geometric cover otherwise.
+    async fn push_wechat_draft_with_cover(
+        &self,
+        title: &str,
+        author: &str,
+        markdown: &str,
+        article_sha256: &str,
+        approval: &HumanApprovalToken,
+        _cover_bytes: Option<&[u8]>,
+    ) -> Result<DraftReceipt, PortError> {
+        self.push_wechat_draft_only(title, author, markdown, article_sha256, approval)
+            .await
+    }
 }
 
 #[derive(Debug, Clone)]

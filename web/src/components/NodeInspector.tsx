@@ -133,7 +133,7 @@ export function NodeInspector({
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
       setCoverUrl(`${d.preview_url}?t=${Date.now()}`);
-      setCoverMsg(`已存入 SeaweedFS（${d.bytes} B）`);
+      setCoverMsg(`已存入 SeaweedFS（${d.bytes} B），审批推草稿时自动作为封面`);
       onNotice('封面已生成并保存至 SeaweedFS');
     } catch (e) {
       setCoverMsg(e instanceof Error ? e.message : '封面生成失败');

@@ -1483,6 +1483,7 @@ dependencies = [
  "infra-model-router",
  "infra-nats",
  "infra-postgres",
+ "infra-seaweedfs",
  "infra-wechat",
  "obs-telemetry",
  "ports",

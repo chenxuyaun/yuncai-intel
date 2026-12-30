@@ -11,6 +11,7 @@ domain-core.workspace = true
 infra-model-router.workspace = true
 infra-nats.workspace = true
 infra-postgres.workspace = true
+infra-seaweedfs.workspace = true
 infra-wechat.workspace = true
 obs-telemetry.workspace = true
 ports.workspace = true
