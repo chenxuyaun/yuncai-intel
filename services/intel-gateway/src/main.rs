@@ -81,6 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/snapshots/{snapshot_id}/preview", get(routes_runs::preview_snapshot))
         .route("/api/v1/runs/{run_id}/derive", post(routes_runs::derive_platform))
         .route("/api/v1/runs/{run_id}/cover", post(routes_runs::generate_cover).get(routes_runs::get_cover))
+        .route("/api/v1/runs/{run_id}/illustrations", post(routes_runs::generate_illustration))
+        .route("/api/v1/runs/{run_id}/illustrations/{image_id}", get(routes_runs::get_illustration))
         .route("/api/v1/command/overview", get(routes_runs::command_overview))
         .route("/api/v1/runs", post(routes_runs::start_run))
         .route("/api/v1/runs/{run_id}", get(routes_runs::get_run))

@@ -302,8 +302,13 @@ impl OrchestratorService for OrchestratorSvc {
             .map_err(|e| Status::internal(e.to_string()))?;
 
         let custom_cover = if let Some(s3) = &self.seaweed {
-            let key = format!("{}/covers/{}.png", run.tenant_id, run.id);
-            match s3.get_raw_object(&key).await {
+            let canonical_key = format!("{}/covers/{}", run.tenant_id, run.id);
+            let legacy_key = format!("{}/covers/{}.png", run.tenant_id, run.id);
+            let loaded = match s3.get_raw_object(&canonical_key).await {
+                Ok(b) if !b.is_empty() => Ok(b),
+                _ => s3.get_raw_object(&legacy_key).await,
+            };
+            match loaded {
                 Ok(bytes) if !bytes.is_empty() => {
                     tracing::info!(run_id = %run.id, bytes = bytes.len(), "loaded custom cover from SeaweedFS for WeChat draft");
                     Some(bytes)

@@ -1011,6 +1011,12 @@ export default function App() {
             onFork={(note) => void handleFork(note)}
             onSaveArticle={handleSaveArticle}
             onRevise={handleReviseArticle}
+            onRefresh={async () => {
+              if (activeRunId) {
+                await fetchTrace(activeRunId);
+                await fetchOverview();
+              }
+            }}
             onOpenDiff={() => setDiffOpen(true)}
             onNotice={setNotice}
             approvalInvalidated={approvalInvalidated}

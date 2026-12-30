@@ -185,7 +185,11 @@ impl WeChatDraftPublisher {
             .bytes()
             .await
             .map_err(|e| PortError::Upstream(e.to_string()))?;
-        let part = Part::bytes(bytes.to_vec()).file_name("article_img.png").mime_str("image/png").map_err(|e| PortError::Upstream(e.to_string()))?;
+        let (upload_bytes, mime, ext) = Self::ensure_wechat_supported_image(&bytes)?;
+        let part = Part::bytes(upload_bytes)
+            .file_name(format!("article_img.{ext}"))
+            .mime_str(mime)
+            .map_err(|e| PortError::Upstream(e.to_string()))?;
         let form = Form::new().part("media", part);
         let resp: serde_json::Value = self
             .http

@@ -1,6 +1,6 @@
 use crate::state::{
     ApprovalDto, CoverDto, CreateRunDto, DeriveDto, ForkDto, GatewayState, HealthDto,
-    ReviseDto, UpdateArticleDto,
+    IllustrationDto, ReviseDto, UpdateArticleDto,
 };
 use crate::{manifest, redaction};
 use axum::{
@@ -17,7 +17,7 @@ use contracts_proto::intel::v1::{
     ForkFromBundleRequest, GetWorkflowRequest, HumanApprovalRequest, StartWorkflowRequest,
     StreamRunEventsRequest,
 };
-use domain_core::{audit_article_citations, parse_verify_report, ArticleDraft, REVIEWER_PREFIX};
+use domain_core::{audit_article_citations, parse_verify_report, AgentCheckpoint, ArticleDraft, REVIEWER_PREFIX};
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
 use shared_kernel::{default_tenant_id, sha256_hex};
 use std::convert::Infallible;
@@ -183,8 +183,10 @@ pub async fn generate_cover(
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     };
     let img_bytes = img.bytes;
-    let key = format!("{}/covers/{run_id}.png", run.tenant_id);
-    let s3_uri = match seaweed.put_raw_object(&key, &img.content_type, &img_bytes).await {
+    let detected_ct = detect_image_content_type(&img_bytes);
+    // Canonical extension-less S3 key avoids stale .png vs .webp collisions; `get_cover` still falls back to legacy `.png`.
+    let key = format!("{}/covers/{run_id}", run.tenant_id);
+    let s3_uri = match seaweed.put_raw_object(&key, detected_ct, &img_bytes).await {
         Ok(u) => u,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     };
@@ -197,6 +199,7 @@ pub async fn generate_cover(
             run.article.as_ref().map(|a| a.id).unwrap_or(run.id),
             serde_json::json!({
                 "s3_uri": s3_uri,
+                "content_type": detected_ct,
                 "bytes": img_bytes.len(),
                 "size": size,
                 "provider_id": img.provider_id,
@@ -212,6 +215,7 @@ pub async fn generate_cover(
             "ok": true,
             "run_id": run_id,
             "s3_uri": s3_uri,
+            "content_type": detected_ct,
             "bytes": img_bytes.len(),
             "provider_id": img.provider_id,
             "model": img.model,
@@ -222,20 +226,29 @@ pub async fn generate_cover(
         .into_response()
 }
 
+fn detect_image_content_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
 pub async fn get_cover(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
     let Some(seaweed) = &st.seaweed else {
         return (StatusCode::SERVICE_UNAVAILABLE, "seaweedfs not configured").into_response();
     };
-    let key = format!("{}/covers/{run_id}.png", default_tenant_id());
-    match seaweed.get_raw_object(&key).await {
+    let canonical_key = format!("{}/covers/{run_id}", default_tenant_id());
+    let legacy_key = format!("{}/covers/{run_id}.png", default_tenant_id());
+    let loaded = match seaweed.get_raw_object(&canonical_key).await {
+        Ok(b) if !b.is_empty() => Ok(b),
+        _ => seaweed.get_raw_object(&legacy_key).await,
+    };
+    match loaded {
         Ok(bytes) => {
-            let ct = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                "image/jpeg"
-            } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-                "image/webp"
-            } else {
-                "image/png"
-            };
+            let ct = detect_image_content_type(&bytes);
             (
                 StatusCode::OK,
                 [(axum::http::header::CONTENT_TYPE, ct)],
@@ -244,6 +257,151 @@ pub async fn get_cover(State(st): State<GatewayState>, Path(run_id): Path<Uuid>)
                 .into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "cover not generated").into_response(),
+    }
+}
+
+/// Generates an inline article illustration via `ImageGenPort`, stores it in SeaweedFS with real MIME,
+/// and optionally appends `![alt](http://.../illustrations/{id})` into the article Markdown so WeChat
+/// draft push automatically uploads it to `/cgi-bin/media/uploadimg` (with WebP->PNG transcoding).
+pub async fn generate_illustration(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    Json(body): Json<IllustrationDto>,
+) -> impl IntoResponse {
+    if !st.router.has_ready_provider(ModelRole::Image).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "未配置可用生图服务（image 角色）" })),
+        )
+            .into_response();
+    }
+    let Some(seaweed) = &st.seaweed else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置 SEAWEEDFS_S3_URL" }))).into_response();
+    };
+    let mut run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let title = run.article.as_ref().map(|a| a.title.as_str()).unwrap_or(&run.objective).to_string();
+    let prompt = body
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            format!("极简扁平概念配图，无任何文字与水印，解释主题「{title}」，清爽白底与蓝色/青色线条，专业技术专栏质感")
+        });
+    let alt = body
+        .alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("正文配图")
+        .to_string();
+    let size = body.size.as_deref().unwrap_or("1024x576");
+
+    let img = match st
+        .router
+        .generate(ImageGenRequest {
+            prompt,
+            size: size.to_string(),
+            style_hint: None,
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let detected_ct = detect_image_content_type(&img.bytes);
+    let image_id = Uuid::now_v7();
+    let key = format!("{}/illustrations/{run_id}/{image_id}", run.tenant_id);
+    let s3_uri = match seaweed.put_raw_object(&key, detected_ct, &img.bytes).await {
+        Ok(u) => u,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let preview_path = format!("/api/v1/runs/{run_id}/illustrations/{image_id}");
+    let bind_addr = std::env::var("GATEWAY_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8088".into());
+    let local_url = format!("http://{bind_addr}{preview_path}");
+
+    let mut appended = false;
+    let mut new_sha256: Option<String> = None;
+    if body.append_to_article.unwrap_or(true)
+        && let Some(article) = run.article.as_mut()
+    {
+        let md_img = format!("\n\n![{alt}]({local_url})\n");
+        article.markdown.push_str(&md_img);
+        article.article_sha256 = sha256_hex(article.markdown.as_bytes());
+        article.created_at = Utc::now();
+        new_sha256 = Some(article.article_sha256.clone());
+        run.status = "awaiting_human_approval".into();
+        run.updated_at = Utc::now();
+        if let Err(e) = st.pg.upsert_run(&run).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+        }
+        appended = true;
+    }
+
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            &img.provider_id,
+            "illustration_generated",
+            run.article.as_ref().map(|a| a.id).unwrap_or(run.id),
+            serde_json::json!({
+                "image_id": image_id,
+                "s3_uri": s3_uri,
+                "content_type": detected_ct,
+                "bytes": img.bytes.len(),
+                "appended_to_article": appended,
+                "provider_id": img.provider_id,
+                "model": img.model,
+            }),
+        )
+        .await;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "image_id": image_id,
+            "s3_uri": s3_uri,
+            "content_type": detected_ct,
+            "bytes": img.bytes.len(),
+            "preview_url": preview_path,
+            "markdown_snippet": format!("![{alt}]({local_url})"),
+            "appended_to_article": appended,
+            "new_article_sha256": new_sha256,
+            "provider_id": img.provider_id,
+            "model": img.model,
+            "latency_ms": img.latency_ms,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn get_illustration(
+    State(st): State<GatewayState>,
+    Path((run_id, image_id)): Path<(Uuid, Uuid)>,
+) -> impl IntoResponse {
+    let Some(seaweed) = &st.seaweed else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "seaweedfs not configured").into_response();
+    };
+    let key = format!("{}/illustrations/{run_id}/{image_id}", default_tenant_id());
+    match seaweed.get_raw_object(&key).await {
+        Ok(bytes) => {
+            let ct = detect_image_content_type(&bytes);
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, ct)],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "illustration not found").into_response(),
     }
 }
 
@@ -782,6 +940,33 @@ pub async fn revise_article(
                         prev_article.id,
                         payload.clone(),
                     )
+                    .await;
+                let status_label = if rep.verdict.eq_ignore_ascii_case("pass") { "通过" } else { "建议修订" };
+                let cp_summary = format!(
+                    "复核{status_label}（{} 项提示）：{note} · 模型 {}/{}",
+                    rep.issues.len(),
+                    v_resp.provider_id,
+                    v_resp.model
+                );
+                let _ = st
+                    .pg
+                    .insert_checkpoint(&AgentCheckpoint {
+                        id: Uuid::now_v7(),
+                        tenant_id: run.tenant_id,
+                        run_id: run.id,
+                        branch_id: run.topic_id,
+                        parent_checkpoint_id: None,
+                        node_name: "verify_and_review".into(),
+                        idempotency_key: format!("revise-verify-{}-{}", run.id, Uuid::now_v7()),
+                        status: "completed".into(),
+                        summary: cp_summary,
+                        input_tokens: v_resp.input_tokens as i64,
+                        cached_input_tokens: v_resp.cached_input_tokens as i64,
+                        output_tokens: v_resp.output_tokens as i64,
+                        cost_usd: v_resp.cost_usd,
+                        latency_ms: v_resp.latency_ms as i64,
+                        created_at: Utc::now(),
+                    })
                     .await;
                 verify_summary_json = payload;
             }

@@ -61,6 +61,7 @@ interface Props {
     draft_model?: string;
     verify?: { verdict?: string; issue_count?: number; summary?: string } | null;
   } | null>;
+  onRefresh?: () => Promise<void>;
   onOpenDiff: () => void;
   onNotice: (msg: string) => void;
   approvalInvalidated?: { signedHash: string; currentHash: string } | null;
@@ -80,6 +81,7 @@ export function NodeInspector({
   onFork,
   onSaveArticle,
   onRevise,
+  onRefresh,
   onOpenDiff,
   onNotice,
   approvalInvalidated,
@@ -108,6 +110,9 @@ export function NodeInspector({
   const [coverBusy, setCoverBusy] = useState(false);
   const [coverUrl, setCoverUrl] = useState<string | null>(null);
   const [coverMsg, setCoverMsg] = useState<string | null>(null);
+  const [illuBusy, setIlluBusy] = useState(false);
+  const [illuUrl, setIlluUrl] = useState<string | null>(null);
+  const [illuMsg, setIlluMsg] = useState<string | null>(null);
   const [reviseNote, setReviseNote] = useState('');
   const [reviseBusy, setReviseBusy] = useState(false);
   const [reviseResult, setReviseResult] = useState<{
@@ -692,12 +697,48 @@ export function NodeInspector({
                         <button type="button" className="tool-btn" disabled={coverBusy} onClick={() => void runCover()}>
                           {coverBusy ? '生图中…' : '生成封面图'}
                         </button>
+                        <button
+                          type="button"
+                          className="tool-btn"
+                          disabled={illuBusy}
+                          onClick={async () => {
+                            if (!trace?.run.id) return;
+                            setIlluBusy(true);
+                            setIlluMsg(null);
+                            try {
+                              const res = await fetch(`/api/v1/runs/${encodeURIComponent(trace.run.id)}/illustrations`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ append_to_article: true, size: '1024x576' }),
+                              });
+                              const d = await res.json();
+                              if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+                              setIlluUrl(`${d.preview_url}?t=${Date.now()}`);
+                              setIlluMsg(`已插入正文末尾（${d.bytes} B · ${d.content_type}），推微信草稿时自动转存 CDN`);
+                              if (onRefresh) await onRefresh();
+                            } catch (e) {
+                              setIlluMsg(e instanceof Error ? e.message : '插图生成失败');
+                            } finally {
+                              setIlluBusy(false);
+                            }
+                          }}
+                        >
+                          {illuBusy ? '生成中…' : '生成正文插图'}
+                        </button>
                       </div>
                       {coverMsg && <span className="insp-muted">{coverMsg}</span>}
                       {coverUrl && (
                         <img
                           src={coverUrl}
                           alt="Muse2API 生成封面"
+                          style={{ width: '100%', borderRadius: 10, border: '1px solid #E2E8F0' }}
+                        />
+                      )}
+                      {illuMsg && <span className="insp-muted">{illuMsg}</span>}
+                      {illuUrl && (
+                        <img
+                          src={illuUrl}
+                          alt="正文配图预览"
                           style={{ width: '100%', borderRadius: 10, border: '1px solid #E2E8F0' }}
                         />
                       )}

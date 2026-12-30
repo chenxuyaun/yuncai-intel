@@ -113,3 +113,11 @@ pub struct CoverDto {
 pub struct ReviseDto {
     pub extra_note: Option<String>,
 }
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct IllustrationDto {
+    pub prompt: Option<String>,
+    pub alt: Option<String>,
+    pub size: Option<String>,
+    pub append_to_article: Option<bool>,
+}
