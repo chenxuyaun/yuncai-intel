@@ -1,5 +1,6 @@
 mod manifest;
 mod redaction;
+mod settings;
 
 use axum::{
     extract::{
@@ -58,8 +59,8 @@ struct GatewayState {
     pg: Arc<PostgresStore>,
     seaweed: Option<Arc<SeaweedFsStore>>,
     ch: Option<Arc<ClickHouseClient>>,
-    deepseek: Option<Arc<DeepSeekClient>>,
-    muse: Option<Muse2ApiConfig>,
+    deepseek: Arc<tokio::sync::RwLock<Option<Arc<DeepSeekClient>>>>,
+    muse: Arc<tokio::sync::RwLock<Option<Muse2ApiConfig>>>,
     http: reqwest::Client,
     nats_monitor_url: String,
     orchestrator_grpc_url: String,
@@ -173,13 +174,205 @@ fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+async fn get_settings() -> Json<settings::SettingsView> {
+    Json(settings::build_settings_view())
+}
+
+async fn put_settings(
+    State(st): State<GatewayState>,
+    Json(body): Json<settings::SettingsUpdateDto>,
+) -> impl IntoResponse {
+    let mut restart_needed = false;
+    let res: Result<String, String> = match body.group.as_str() {
+        "deepseek" => {
+            let mut updates: Vec<(&str, Option<&str>)> = Vec::new();
+            let base = body.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let model = body.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let key = body.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(b) = base {
+                updates.push(("DEEPSEEK_API_BASE", Some(b)));
+            }
+            if let Some(m) = model {
+                updates.push(("DEEPSEEK_MODEL", Some(m)));
+            }
+            if body.clear_key == Some(true) {
+                updates.push(("DEEPSEEK_API_KEY", None));
+            } else if let Some(k) = key {
+                updates.push(("DEEPSEEK_API_KEY", Some(k)));
+            }
+            settings::merge_write_dotenv(&updates).map(|_| {
+                if let Some(k) = key {
+                    unsafe { std::env::set_var("DEEPSEEK_API_KEY", k); }
+                }
+                if let Some(b) = base {
+                    unsafe { std::env::set_var("DEEPSEEK_API_BASE", b); }
+                }
+                if let Some(m) = model {
+                    unsafe { std::env::set_var("DEEPSEEK_MODEL", m); }
+                }
+                restart_needed = true;
+                "已保存 DeepSeek 配置至本机 .env（网关已热更新，ingestor/decomposer/orchestrator 重启后同步）".to_string()
+            })
+        }
+        "muse2api" => {
+            let mut updates: Vec<(&str, Option<&str>)> = Vec::new();
+            let base = body.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let model = body.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let key = body.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(b) = base {
+                updates.push(("MUSE2API_BASE_URL", Some(b.trim_end_matches('/'))));
+            }
+            if let Some(m) = model {
+                updates.push(("MUSE2API_MODEL", Some(m)));
+            }
+            if body.clear_key == Some(true) {
+                updates.push(("MUSE2API_API_KEY", None));
+            } else if let Some(k) = key {
+                updates.push(("MUSE2API_API_KEY", Some(k)));
+            }
+            settings::merge_write_dotenv(&updates).map(|_| "Muse2API 已保存并热生效（无需重启）".to_string())
+        }
+        "wechat" => {
+            let mut updates: Vec<(&str, Option<&str>)> = Vec::new();
+            let aid = body.app_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let sec = body.app_secret.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let thumb = body.default_thumb_media_id.as_deref().map(str::trim);
+            if let Some(a) = aid {
+                updates.push(("WECHAT_APP_ID", Some(a)));
+            }
+            if body.clear_key == Some(true) {
+                updates.push(("WECHAT_APP_SECRET", None));
+            } else if let Some(s) = sec {
+                updates.push(("WECHAT_APP_SECRET", Some(s)));
+            }
+            if let Some(t) = thumb {
+                updates.push(("WECHAT_DEFAULT_THUMB_MEDIA_ID", if t.is_empty() { None } else { Some(t) }));
+            }
+            restart_needed = true;
+            settings::merge_write_dotenv(&updates).map(|_| "已保存微信草稿箱配置至 .env（重启 intel-orchestrator 后生效）".to_string())
+        }
+        _ => Err("未知配置组".into()),
+    };
+
+    if let Err(e) = res {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response();
+    }
+    let msg = res.unwrap();
+
+    // Hot-reload Muse2API & DeepSeek inside gateway
+    if body.group == "muse2api" {
+        let next_muse = match (
+            settings::read_env_value("MUSE2API_BASE_URL"),
+            settings::read_env_value("MUSE2API_API_KEY"),
+        ) {
+            (Some(base_url), Some(api_key)) => Some(Muse2ApiConfig {
+                base_url,
+                api_key,
+                model: settings::read_env_value("MUSE2API_MODEL").unwrap_or_else(|| "muse-image".into()),
+            }),
+            _ => None,
+        };
+        *st.muse.write().await = next_muse;
+    } else if body.group == "deepseek" {
+        let next_ds = if body.clear_key == Some(true) {
+            None
+        } else {
+            DeepSeekClient::from_env().ok().map(Arc::new)
+        };
+        *st.deepseek.write().await = next_ds;
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "message": msg,
+            "restart_needed": restart_needed,
+            "settings": settings::build_settings_view()
+        })),
+    )
+        .into_response()
+}
+
+async fn test_settings(
+    State(st): State<GatewayState>,
+    Json(body): Json<settings::SettingsTestDto>,
+) -> impl IntoResponse {
+    match body.target.as_str() {
+        "deepseek" => {
+            let Some(key) = settings::read_env_value("DEEPSEEK_API_KEY") else {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "message": "未配置 DEEPSEEK_API_KEY" }))).into_response();
+            };
+            let base = settings::read_env_value("DEEPSEEK_API_BASE").unwrap_or_else(|| "https://api.deepseek.com".into());
+            let url = format!("{}/models", base.trim_end_matches('/'));
+            match st.http.get(&url).bearer_auth(&key).timeout(Duration::from_secs(10)).send().await {
+                Ok(r) if r.status().is_success() => {
+                    let count = r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("data")?.as_array().map(|a| a.len())).unwrap_or(0);
+                    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "message": format!("连通正常（返回 {count} 个可用模型）") }))).into_response()
+                }
+                Ok(r) => (StatusCode::OK, Json(serde_json::json!({ "ok": false, "message": format!("上游返回 HTTP {}", r.status()) }))).into_response(),
+                Err(e) => (StatusCode::OK, Json(serde_json::json!({ "ok": false, "message": format!("连接失败：{e}") }))).into_response(),
+            }
+        }
+        "muse2api" => {
+            let Some(base) = settings::read_env_value("MUSE2API_BASE_URL") else {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "message": "未配置 MUSE2API_BASE_URL" }))).into_response();
+            };
+            let Some(key) = settings::read_env_value("MUSE2API_API_KEY") else {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "message": "未配置 MUSE2API_API_KEY" }))).into_response();
+            };
+            let url = format!("{}/models", base.trim_end_matches('/'));
+            match st.http.get(&url).bearer_auth(&key).timeout(Duration::from_secs(10)).send().await {
+                Ok(r) if r.status().is_success() => {
+                    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "message": "Muse2API 鉴权与 /models 连通正常" }))).into_response()
+                }
+                Ok(r) if r.status().as_u16() == 404 => {
+                    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "message": "服务可达（/models 返回 404，可直接在主笔节点点生成封面测试）" }))).into_response()
+                }
+                Ok(r) => (StatusCode::OK, Json(serde_json::json!({ "ok": false, "message": format!("Muse2API 返回 HTTP {}", r.status()) }))).into_response(),
+                Err(e) => (StatusCode::OK, Json(serde_json::json!({ "ok": false, "message": format!("连接失败：{e}") }))).into_response(),
+            }
+        }
+        "wechat" => {
+            let Some(aid) = settings::read_env_value("WECHAT_APP_ID") else {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "message": "未配置 WECHAT_APP_ID" }))).into_response();
+            };
+            let Some(sec) = settings::read_env_value("WECHAT_APP_SECRET") else {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "message": "未配置 WECHAT_APP_SECRET" }))).into_response();
+            };
+            match st
+                .http
+                .get("https://api.weixin.qq.com/cgi-bin/token")
+                .query(&[("grant_type", "client_credential"), ("appid", aid.as_str()), ("secret", sec.as_str())])
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(r) => {
+                    let v = r.json::<serde_json::Value>().await.unwrap_or_default();
+                    if v.get("access_token").is_some() {
+                        (StatusCode::OK, Json(serde_json::json!({ "ok": true, "message": "微信 token 获取成功（未触发任何草稿/发布操作）" }))).into_response()
+                    } else {
+                        let code = v.get("errcode").and_then(|x| x.as_i64()).unwrap_or(-1);
+                        let msg = v.get("errmsg").and_then(|x| x.as_str()).unwrap_or("unknown");
+                        (StatusCode::OK, Json(serde_json::json!({ "ok": false, "message": format!("errcode {code}: {msg}") }))).into_response()
+                    }
+                }
+                Err(e) => (StatusCode::OK, Json(serde_json::json!({ "ok": false, "message": format!("连接失败：{e}") }))).into_response(),
+            }
+        }
+        _ => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "message": "未知检测目标" }))).into_response(),
+    }
+}
+
 #[utoipa::path(post, path = "/api/v1/runs/{run_id}/derive", request_body = DeriveDto, responses((status = 200)))]
 async fn derive_platform(
     State(st): State<GatewayState>,
     Path(run_id): Path<Uuid>,
     Json(body): Json<DeriveDto>,
 ) -> impl IntoResponse {
-    let Some(deepseek) = &st.deepseek else {
+    let ds_guard = st.deepseek.read().await.clone();
+    let Some(deepseek) = ds_guard else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置 DEEPSEEK_API_KEY" }))).into_response();
     };
     let run = match st.pg.get_run(run_id).await {
@@ -278,7 +471,8 @@ async fn generate_cover(
     Path(run_id): Path<Uuid>,
     Json(body): Json<CoverDto>,
 ) -> impl IntoResponse {
-    let Some(muse) = &st.muse else {
+    let muse_guard = st.muse.read().await.clone();
+    let Some(muse) = muse_guard else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -441,13 +635,15 @@ async fn architecture_manifest() -> impl IntoResponse {
 
 #[utoipa::path(get, path = "/api/v1/health", responses((status = 200, body = HealthDto)))]
 async fn health(State(st): State<GatewayState>) -> Json<HealthDto> {
+    let ds_ok = st.deepseek.read().await.is_some();
+    let muse_ok = st.muse.read().await.is_some();
     Json(HealthDto {
         ok: true,
         service: "intel-gateway".into(),
         postgres_connected: true,
         clickhouse_enabled: st.ch.is_some(),
-        deepseek_configured: st.deepseek.is_some(),
-        muse2api_configured: st.muse.is_some(),
+        deepseek_configured: ds_ok,
+        muse2api_configured: muse_ok,
         freepublish_blocked: true,
     })
 }
@@ -607,14 +803,16 @@ async fn get_run_trace(State(st): State<GatewayState>, Path(run_id): Path<Uuid>)
             }),
         );
         obj.insert("nats".into(), nats_info);
+        let ds_ok = st.deepseek.read().await.is_some();
+        let muse_ok = st.muse.read().await.is_some();
         obj.insert(
             "gateway".into(),
             serde_json::json!({
                 "service": "intel-gateway",
                 "postgres_connected": true,
                 "clickhouse_enabled": st.ch.is_some(),
-                "deepseek_configured": st.deepseek.is_some(),
-                "muse2api_configured": st.muse.is_some(),
+                "deepseek_configured": ds_ok,
+                "muse2api_configured": muse_ok,
                 "freepublish_blocked": true,
                 "orchestrator_grpc_url": st.orchestrator_grpc_url,
             }),
@@ -795,7 +993,7 @@ async fn assistant_chat(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     let pg = st.pg.clone();
-    let ds = st.deepseek.clone();
+    let ds = st.deepseek.read().await.clone();
 
     tokio::spawn(async move {
         let Some(deepseek) = ds else {
@@ -962,25 +1160,25 @@ async fn handle_ws(mut socket: WebSocket, st: GatewayState) {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    settings::load_dotenv_into_process();
     obs_telemetry::init_json_tracing("intel-gateway");
     let pg = Arc::new(PostgresStore::connect_from_env().await?);
     let seaweed = SeaweedFsStore::from_env().ok().map(Arc::new);
     let ch = ClickHouseClient::from_env().ok().map(Arc::new);
-    let deepseek = DeepSeekClient::from_env().ok().map(Arc::new);
-    let muse = match (
-        std::env::var("MUSE2API_BASE_URL").ok().filter(|s| !s.trim().is_empty()),
-        std::env::var("MUSE2API_API_KEY").ok().filter(|s| !s.trim().is_empty()),
-    ) {
-        (Some(base_url), Some(api_key)) => Some(Muse2ApiConfig {
-            base_url,
-            api_key,
-            model: std::env::var("MUSE2API_MODEL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "muse-image".into()),
-        }),
-        _ => None,
-    };
+    let deepseek = Arc::new(tokio::sync::RwLock::new(DeepSeekClient::from_env().ok().map(Arc::new)));
+    let muse = Arc::new(tokio::sync::RwLock::new(
+        match (
+            settings::read_env_value("MUSE2API_BASE_URL"),
+            settings::read_env_value("MUSE2API_API_KEY"),
+        ) {
+            (Some(base_url), Some(api_key)) => Some(Muse2ApiConfig {
+                base_url,
+                api_key,
+                model: settings::read_env_value("MUSE2API_MODEL").unwrap_or_else(|| "muse-image".into()),
+            }),
+            _ => None,
+        },
+    ));
     let orchestrator_grpc_url = std::env::var("ORCHESTRATOR_GRPC_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:50052".into());
     let nats_monitor_url = std::env::var("NATS_MONITOR_URL")
@@ -1002,6 +1200,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let api = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/settings", get(get_settings).put(put_settings))
+        .route("/api/v1/settings/test", post(test_settings))
         .route("/openapi.json", get(openapi_json))
         .route("/api/v1/architecture/manifest", get(architecture_manifest))
         .route("/api/v1/snapshots/{snapshot_id}/preview", get(preview_snapshot))

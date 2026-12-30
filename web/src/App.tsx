@@ -24,6 +24,7 @@ import {
   Play,
   Plus,
   Search,
+  Settings,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ import { TimelineWaterfall } from './components/TimelineWaterfall';
 import { ForkDiffModal } from './components/ForkDiffModal';
 import { CodeBoundaryView } from './components/CodeBoundaryView';
 import { DeploymentView } from './components/DeploymentView';
+import { SettingsDrawer } from './components/SettingsDrawer';
 
 const NODE_TYPES = {
   archNode: ArchNodeCard,
@@ -157,8 +159,9 @@ export default function App() {
   const [focusRequest, setFocusRequest] = useState<{ id: string; tick: number } | null>(null);
   const [mobileMode, setMobileMode] = useState<'list' | 'canvas'>('list');
 
-  // Assistant drawer
+  // Assistant & settings drawers
   const [asstOpen, setAsstOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [chatMsgs, setChatMsgs] = useState<ChatMsg[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [chatSearch, setChatSearch] = useState(false);
@@ -790,6 +793,9 @@ export default function App() {
               <i /> S3
             </span>
           </div>
+          <button type="button" className="icon-btn" title="模型与凭据设置" onClick={() => setSettingsOpen(true)}>
+            <Settings size={16} />
+          </button>
           <button type="button" className="icon-btn" title="云说助手" onClick={() => setAsstOpen(true)}>
             <MessageSquareText size={16} />
           </button>
@@ -1051,6 +1057,16 @@ export default function App() {
 
       {diffOpen && (
         <ForkDiffModal runs={runs} initialA={activeRunId} onClose={() => setDiffOpen(false)} />
+      )}
+
+      {settingsOpen && (
+        <SettingsDrawer
+          onClose={() => setSettingsOpen(false)}
+          onUpdated={() => {
+            void fetchOverview();
+            if (activeRunId) void fetchTrace(activeRunId);
+          }}
+        />
       )}
 
       {/* Assistant Drawer */}
