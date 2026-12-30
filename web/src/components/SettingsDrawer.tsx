@@ -148,6 +148,10 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
   const [newModelId, setNewModelId] = useState('');
   const [newModelName, setNewModelName] = useState('');
   const [newModelPurpose, setNewModelPurpose] = useState<ModelPurpose>('chat');
+  const [editingPriceKey, setEditingPriceKey] = useState<string | null>(null);
+  const [priceIn, setPriceIn] = useState('');
+  const [priceCache, setPriceCache] = useState('');
+  const [priceOut, setPriceOut] = useState('');
 
   // Custom add draft
   const [cName, setCName] = useState('');
@@ -369,6 +373,53 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
     } finally {
       setSavingId(null);
     }
+  };
+
+  const openPriceEditor = (providerId: string, m: ModelEntry) => {
+    const key = `${providerId}::${m.id}`;
+    if (editingPriceKey === key) {
+      setEditingPriceKey(null);
+      return;
+    }
+    setEditingPriceKey(key);
+    setPriceIn(m.input_usd_per_1m != null ? String(m.input_usd_per_1m) : '');
+    setPriceCache(m.cached_input_usd_per_1m != null ? String(m.cached_input_usd_per_1m) : '');
+    setPriceOut(m.output_usd_per_1m != null ? String(m.output_usd_per_1m) : '');
+  };
+
+  const parseOptionalPrice = (raw: string): number | null | 'invalid' => {
+    const t = raw.trim();
+    if (!t) return null;
+    const n = Number(t);
+    if (!Number.isFinite(n) || n < 0) return 'invalid';
+    return n;
+  };
+
+  const handleSaveModelPrice = async (p: ProviderEntry, m: ModelEntry, clear = false) => {
+    if (clear) {
+      const next = p.models.map((x) =>
+        x.id === m.id
+          ? { ...x, input_usd_per_1m: null, cached_input_usd_per_1m: null, output_usd_per_1m: null }
+          : x
+      );
+      await saveProvider({ ...p, models: next });
+      setEditingPriceKey(null);
+      return;
+    }
+    const inp = parseOptionalPrice(priceIn);
+    const cache = parseOptionalPrice(priceCache);
+    const out = parseOptionalPrice(priceOut);
+    if (inp === 'invalid' || cache === 'invalid' || out === 'invalid') {
+      setNotes((prev) => ({ ...prev, [p.id]: { ok: false, text: '单价必须为 ≥ 0 的数字（留空表示未定价）' } }));
+      return;
+    }
+    const next = p.models.map((x) =>
+      x.id === m.id
+        ? { ...x, input_usd_per_1m: inp, cached_input_usd_per_1m: cache, output_usd_per_1m: out }
+        : x
+    );
+    await saveProvider({ ...p, models: next });
+    setEditingPriceKey(null);
   };
 
   const handleTestWechat = async () => {
@@ -750,39 +801,85 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
                             </button>
                           </div>
                           <div className="mc-model-list">
-                            {p.models.map((m) => (
-                              <div key={m.id} className={`mc-model-item ${m.enabled ? '' : 'off'}`}>
-                                <label>
-                                  <input
-                                    type="checkbox"
-                                    checked={m.enabled}
-                                    onChange={() => {
-                                      const next = p.models.map((x) => (x.id === m.id ? { ...x, enabled: !x.enabled } : x));
-                                      void saveProvider({ ...p, models: next });
-                                    }}
-                                  />
-                                  <strong>{m.name}</strong>
-                                  <code>{m.id}</code>
-                                  <span className="insp-pill-gray">{PURPOSE_LABELS[m.purpose]}</span>
-                                  {m.input_usd_per_1m != null && m.output_usd_per_1m != null ? (
-                                    <span className="insp-pill-gray tabular">${m.input_usd_per_1m}/${m.output_usd_per_1m}/1M</span>
-                                  ) : (
-                                    <span className="insp-muted" style={{ fontSize: 10.5 }}>未定价</span>
+                            {p.models.map((m) => {
+                              const pKey = `${p.id}::${m.id}`;
+                              const priceOpen = editingPriceKey === pKey;
+                              const isTokenModel = m.purpose === 'chat' || m.purpose === 'embedding';
+                              return (
+                                <div key={m.id} className={`mc-model-wrap ${m.enabled ? '' : 'off'}`}>
+                                  <div className="mc-model-item">
+                                    <label>
+                                      <input
+                                        type="checkbox"
+                                        checked={m.enabled}
+                                        onChange={() => {
+                                          const next = p.models.map((x) => (x.id === m.id ? { ...x, enabled: !x.enabled } : x));
+                                          void saveProvider({ ...p, models: next });
+                                        }}
+                                      />
+                                      <strong>{m.name}</strong>
+                                      <code>{m.id}</code>
+                                      <span className="insp-pill-gray">{PURPOSE_LABELS[m.purpose]}</span>
+                                    </label>
+                                    <div className="mc-model-actions">
+                                      <button
+                                        type="button"
+                                        className="mc-price-btn tabular"
+                                        title={isTokenModel ? '点击编辑每百万 Token 单价（USD）' : '查看计费说明'}
+                                        onClick={() => openPriceEditor(p.id, m)}
+                                      >
+                                        {m.input_usd_per_1m != null && m.output_usd_per_1m != null
+                                          ? `$${m.input_usd_per_1m}/${m.output_usd_per_1m}/1M`
+                                          : '未定价 · 设置'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="link-btn"
+                                        style={{ color: '#94A3B8' }}
+                                        onClick={() => {
+                                          const next = p.models.filter((x) => x.id !== m.id);
+                                          void saveProvider({ ...p, models: next });
+                                        }}
+                                      >
+                                        ✕
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {priceOpen && (
+                                    <div className="mc-price-editor">
+                                      {isTokenModel ? (
+                                        <>
+                                          <div className="mc-price-grid">
+                                            <label className="mc-field">
+                                              <span>输入 $/1M</span>
+                                              <input className="insp-input tabular" type="number" step="0.001" min="0" placeholder="例：0.27" value={priceIn} onChange={(e) => setPriceIn(e.target.value)} />
+                                            </label>
+                                            <label className="mc-field">
+                                              <span>缓存读 $/1M</span>
+                                              <input className="insp-input tabular" type="number" step="0.001" min="0" placeholder="可选，留空同输入" value={priceCache} onChange={(e) => setPriceCache(e.target.value)} />
+                                            </label>
+                                            <label className="mc-field">
+                                              <span>输出 $/1M</span>
+                                              <input className="insp-input tabular" type="number" step="0.001" min="0" placeholder="例：1.10" value={priceOut} onChange={(e) => setPriceOut(e.target.value)} />
+                                            </label>
+                                          </div>
+                                          <div className="insp-row-between" style={{ justifyContent: 'flex-end', gap: 6 }}>
+                                            <button type="button" className="tool-btn mc-sm" onClick={() => void handleSaveModelPrice(p, m, true)}>清空单价</button>
+                                            <button type="button" className="tool-btn mc-sm" onClick={() => setEditingPriceKey(null)}>取消</button>
+                                            <button type="button" className="btn-blue mc-sm" onClick={() => void handleSaveModelPrice(p, m)}>保存单价</button>
+                                          </div>
+                                        </>
+                                      ) : (
+                                        <div className="insp-row-between">
+                                          <span className="insp-muted" style={{ fontSize: 11 }}>生图/视频按次计费暂未接入，系统诚实记为「未定价」（$0.00），不编造价格。</span>
+                                          <button type="button" className="tool-btn mc-sm" onClick={() => setEditingPriceKey(null)}>关闭</button>
+                                        </div>
+                                      )}
+                                    </div>
                                   )}
-                                </label>
-                                <button
-                                  type="button"
-                                  className="link-btn"
-                                  style={{ color: '#94A3B8' }}
-                                  onClick={() => {
-                                    const next = p.models.filter((x) => x.id !== m.id);
-                                    void saveProvider({ ...p, models: next });
-                                  }}
-                                >
-                                  ✕
-                                </button>
-                              </div>
-                            ))}
+                                </div>
+                              );
+                            })}
                           </div>
                           <div className="mc-add-model">
                             <input className="insp-input" placeholder="新增模型 ID" value={newModelId} onChange={(e) => setNewModelId(e.target.value)} />
