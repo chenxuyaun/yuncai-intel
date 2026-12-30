@@ -265,16 +265,16 @@ impl LlmPort for DeepSeekClient {
         let t0 = Instant::now();
         let resp = self.post_with_backoff(&url, &payload).await?;
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut full = String::new();
         let (mut input_tokens, mut cached_input_tokens, mut output_tokens) = (0u64, 0u64, 0u64);
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| PortError::Upstream(e.to_string()))?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(idx) = buf.find('\n') {
-                let line = buf[..idx].trim().to_string();
-                buf.drain(..=idx);
+            buf.extend_from_slice(&bytes);
+            while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=idx).collect();
+                let line = String::from_utf8_lossy(&raw_line).trim().to_string();
                 let Some(d) = line.strip_prefix("data:").map(str::trim) else { continue };
                 if d.is_empty() || d == "[DONE]" { continue; }
                 let Ok(val) = serde_json::from_str::<Value>(d) else { continue };

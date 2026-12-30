@@ -186,7 +186,7 @@ impl AnthropicEndpoint {
         let payload = Self::build_payload(model_id, req, true);
         let resp = self.post_with_retry(&payload).await.map_err(|e| (e, false))?;
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut full = String::new();
         let mut emitted_any = false;
         let mut returned_model = model_id.to_string();
@@ -194,10 +194,11 @@ impl AnthropicEndpoint {
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| (PortError::Upstream(e.to_string()), emitted_any))?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(idx) = buf.find('\n') {
-                let line = buf[..idx].trim().to_string();
-                buf.drain(..=idx);
+            // Buffer raw bytes until `\n` so multi-byte UTF-8 chars split across TCP chunks never turn into U+FFFD.
+            buf.extend_from_slice(&bytes);
+            while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=idx).collect();
+                let line = String::from_utf8_lossy(&raw_line).trim().to_string();
                 let Some(d) = line.strip_prefix("data:").map(str::trim) else {
                     continue;
                 };

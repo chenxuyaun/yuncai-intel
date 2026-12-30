@@ -222,4 +222,22 @@ mod tests {
         // 0.5M * $3 + 0.5M * $0.3 + 0.1M * $15 = 1.5 + 0.15 + 1.5 = $3.15
         assert!((resp.cost_usd - 3.15).abs() < 1e-9);
     }
+
+    #[test]
+    fn raw_byte_sse_buffer_preserves_multibyte_chinese_split_across_chunks() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"也更难回答的追问\"}}]}\n\n".as_bytes();
+        // Split right inside the 3-byte UTF-8 sequence for "难"
+        let split_idx = sse.windows(3).position(|w| w == "难".as_bytes()).unwrap() + 1;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut lines = Vec::new();
+        for chunk in [&sse[..split_idx], &sse[split_idx..]] {
+            buf.extend_from_slice(chunk);
+            while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=idx).collect();
+                lines.push(String::from_utf8_lossy(&raw_line).trim().to_string());
+            }
+        }
+        assert!(lines[0].contains("也更难回答的追问"));
+        assert!(!lines[0].contains('\u{FFFD}'));
+    }
 }
