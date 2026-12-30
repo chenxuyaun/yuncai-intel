@@ -4,13 +4,13 @@ use contracts_proto::intel::v1::{
 };
 use domain_core::{
     audit_article_citations, parse_verify_report, AgentCheckpoint, ArticleDraft,
-    FrozenEvidenceBundle, NumberedEvidence, SourceAuthorityTier, WorkflowRun,
+    FrozenEvidenceBundle, NumberedEvidence, SourceAuthorityTier, VerifyReport, WorkflowRun,
 };
 use infra_model_router::ModelRouter;
 use infra_nats::NatsBus;
 use infra_postgres::PostgresStore;
 use infra_seaweedfs::SeaweedFsStore;
-use ports::{KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
+use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
 use shared_kernel::sha256_hex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -415,8 +415,153 @@ pub(crate) async fn draft_and_audit(
 
     // Advisory semantic verification & anti-AI-tone review via ModelRole::Verify.
     // Non-destructive: records findings in `verify_and_review` checkpoint right before human Ed25519 approval.
+    let mut current_article = article;
+    let mut last_cp = cp_draft;
     if h.router.has_ready_provider(ModelRole::Verify).await {
-        run_verify_review(h, run, branch_id, cp_draft, &article, &evidence_text).await;
+        let (v_cp, mut last_report) =
+            run_verify_review(h, run, branch_id, last_cp, &current_article, &evidence_text).await;
+        if let Some(id) = v_cp {
+            last_cp = Some(id);
+        }
+
+        // Part A: optional autonomous revise -> re-verify loop (stops cleanly on pass or max rounds).
+        let max_auto = policy.auto_revise_max_rounds.clamp(0, 3);
+        for round in 1..=max_auto {
+            let Some(rep) = last_report.as_ref() else {
+                break;
+            };
+            if rep.verdict.eq_ignore_ascii_case("pass") && rep.issues.is_empty() {
+                break;
+            }
+            if run.usage.enforce(&run.budget).is_err() {
+                tracing::warn!(run_id = %run.id, round, "auto-revise stopped by 4D budget policy");
+                break;
+            }
+            let _ = h
+                .emit_frame(
+                    run.id,
+                    "STEP_STARTED",
+                    "draft",
+                    &format!("自动修订第 {round}/{max_auto} 轮（基于审校意见）…"),
+                    serde_json::json!({ "round": round }),
+                )
+                .await;
+            let issues_text = rep
+                .issues
+                .iter()
+                .enumerate()
+                .map(|(i, it)| format!("{}. [{}] 原文：「{}」→ 建议：{}", i + 1, it.issue_type, it.excerpt, it.reason))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let rev_prompt = format!(
+                "【冻结证据包（仅可引用以下编号）】\n{evidence_text}\n\n【上一版稿件】\n{}\n\n【审校问题清单（逐条修复）】\n{issues_text}",
+                current_article.markdown
+            );
+            let t_r = Instant::now();
+            match h
+                .router
+                .complete(LlmRequest {
+                    role: ModelRole::Draft,
+                    static_system_prefix: policy.reviser_prompt.clone(),
+                    user_prompt: rev_prompt,
+                    temperature: policy.reviser_temperature,
+                    json_mode: false,
+                    prefer_pro: true,
+                })
+                .await
+            {
+                Ok(r_resp) => {
+                    let revised_md = r_resp.content.trim().to_string();
+                    if revised_md.chars().count() < 120 {
+                        tracing::warn!(run_id = %run.id, round, "auto-revise returned too-short output; keeping prior draft");
+                        break;
+                    }
+                    run.usage.turns_used += 1;
+                    run.usage.input_tokens += r_resp.input_tokens;
+                    run.usage.cached_input_tokens += r_resp.cached_input_tokens;
+                    run.usage.output_tokens += r_resp.output_tokens;
+                    run.usage.cost_usd += r_resp.cost_usd;
+
+                    let prev_sha = current_article.article_sha256.clone();
+                    let rev_title = revised_md
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| l.trim_start_matches('#').trim().to_string())
+                        .unwrap_or_else(|| current_article.title.clone());
+                    let rev_audit = audit_article_citations(&revised_md, bundle);
+                    current_article = ArticleDraft {
+                        id: current_article.id,
+                        run_id: run.id,
+                        topic_id: run.topic_id,
+                        title: rev_title,
+                        markdown: revised_md,
+                        article_sha256: String::new(),
+                        valid_citations: rev_audit.valid_refs,
+                        invalid_citations: rev_audit.invalid_refs,
+                        citation_coverage: rev_audit.coverage,
+                        created_at: Utc::now(),
+                    };
+                    current_article.article_sha256 = sha256_hex(current_article.markdown.as_bytes());
+                    run.article = Some(current_article.clone());
+                    let _ = h
+                        .pg
+                        .append_audit_chain(
+                            run.tenant_id,
+                            "auto-revise-agent",
+                            "article_auto_revised",
+                            current_article.id,
+                            serde_json::json!({
+                                "round": round,
+                                "prev_article_sha256": prev_sha,
+                                "new_article_sha256": current_article.article_sha256,
+                                "provider_id": r_resp.provider_id,
+                                "model": r_resp.model,
+                            }),
+                        )
+                        .await;
+                    if let Some(rcp) = record_checkpoint(
+                        h,
+                        run,
+                        branch_id,
+                        last_cp,
+                        "auto_revise",
+                        format!(
+                            "自动修订第 {round} 轮 · {} 字 · {}/{}",
+                            current_article.markdown.chars().count(),
+                            r_resp.provider_id,
+                            r_resp.model
+                        ),
+                        r_resp.input_tokens as i64,
+                        r_resp.cached_input_tokens as i64,
+                        r_resp.output_tokens as i64,
+                        r_resp.cost_usd,
+                        t_r.elapsed().as_millis() as i64,
+                    )
+                    .await
+                    {
+                        last_cp = Some(rcp);
+                    }
+                    let (v2_cp, rep2) =
+                        run_verify_review(h, run, branch_id, last_cp, &current_article, &evidence_text).await;
+                    if let Some(id) = v2_cp {
+                        last_cp = Some(id);
+                    }
+                    last_report = rep2;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, run_id = %run.id, round, "auto-revise failed; keeping prior draft");
+                    break;
+                }
+            }
+        }
+    }
+
+    // Part A: optional autonomous bespoke cover generation (non-destructive if upstream fails).
+    if policy.auto_generate_cover
+        && h.router.has_ready_provider(ModelRole::Image).await
+        && let Some(seaweed) = &h.seaweed
+    {
+        auto_generate_cover_for_run(h, seaweed, run, branch_id, last_cp, &current_article).await;
     }
 
     run.status = "awaiting_human_approval".into();
@@ -428,13 +573,90 @@ pub(crate) async fn draft_and_audit(
         "approval",
         "文章就绪并锁定 SHA-256，等待人工审批签发 Ed25519 令牌",
         serde_json::json!({
-            "article_id": article.id,
-            "article_sha256": article.article_sha256,
-            "citation_coverage": article.citation_coverage,
+            "article_id": current_article.id,
+            "article_sha256": current_article.article_sha256,
+            "citation_coverage": current_article.citation_coverage,
         }),
     )
     .await?;
     Ok(())
+}
+
+fn detect_cover_ct(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
+async fn auto_generate_cover_for_run(
+    h: &OrchestratorHandle,
+    seaweed: &SeaweedFsStore,
+    run: &mut WorkflowRun,
+    branch_id: Uuid,
+    parent_cp: Option<Uuid>,
+    article: &ArticleDraft,
+) {
+    let t0 = Instant::now();
+    let prompt = format!(
+        "极简瑞士工程美学插画封面，无任何文字，主题：{}，浅灰白与靛蓝青绿点缀，留白克制，专业出版质感",
+        article.title
+    );
+    match h
+        .router
+        .generate(ImageGenRequest {
+            prompt,
+            size: "1280x544".into(),
+            style_hint: None,
+        })
+        .await
+    {
+        Ok(img) => {
+            let ct = detect_cover_ct(&img.bytes);
+            let key = format!("{}/covers/{}", run.tenant_id, run.id);
+            if let Ok(s3_uri) = seaweed.put_raw_object(&key, ct, &img.bytes).await {
+                run.usage.tool_calls_used += 1;
+                run.usage.cost_usd += img.estimated_cost_usd;
+                let _ = h
+                    .pg
+                    .append_audit_chain(
+                        run.tenant_id,
+                        "auto-cover-agent",
+                        "cover_generated",
+                        article.id,
+                        serde_json::json!({
+                            "s3_uri": s3_uri,
+                            "content_type": ct,
+                            "bytes": img.bytes.len(),
+                            "provider_id": img.provider_id,
+                            "model": img.model,
+                            "auto": true,
+                        }),
+                    )
+                    .await;
+                let _ = record_checkpoint(
+                    h,
+                    run,
+                    branch_id,
+                    parent_cp,
+                    "auto_generate_cover",
+                    format!("自动生成封面 {} B ({ct}) · {}/{}", img.bytes.len(), img.provider_id, img.model),
+                    0,
+                    0,
+                    0,
+                    img.estimated_cost_usd,
+                    t0.elapsed().as_millis() as i64,
+                )
+                .await;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, run_id = %run.id, "auto cover generation skipped");
+        }
+    }
 }
 
 async fn run_verify_review(
@@ -444,7 +666,7 @@ async fn run_verify_review(
     cp_draft: Option<Uuid>,
     article: &ArticleDraft,
     evidence_text: &str,
-) {
+) -> (Option<Uuid>, Option<VerifyReport>) {
     let t_v = Instant::now();
     let _ = h
         .emit_frame(
@@ -482,6 +704,7 @@ async fn run_verify_review(
                 if v_resp.used_fallback { " [fallback]" } else { "" },
                 if v_resp.pricing_unknown { " [未定价]" } else { "" },
             );
+            let mut parsed_report = None;
             let summary_text = match parse_verify_report(&v_resp.content) {
                 Ok(rep) => {
                     let status_label = if rep.verdict.eq_ignore_ascii_case("pass") { "通过" } else { "建议修订" };
@@ -518,10 +741,12 @@ async fn run_verify_review(
                             }),
                         )
                         .await;
-                    format!(
+                    let text = format!(
                         "复核{status_label}（{} 项提示）：{note}{top_issue} · 模型 {v_model_tag}",
                         rep.issues.len()
-                    )
+                    );
+                    parsed_report = Some(rep);
+                    text
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "verify agent returned non-JSON report");
@@ -535,7 +760,7 @@ async fn run_verify_review(
                 used_fallback = v_resp.used_fallback,
                 "orchestrator verified article via model router"
             );
-            let _ = record_checkpoint(
+            let cp = record_checkpoint(
                 h,
                 run,
                 branch_id,
@@ -549,10 +774,11 @@ async fn run_verify_review(
                 t_v.elapsed().as_millis() as i64,
             )
             .await;
+            (cp, parsed_report)
         }
         Err(e) => {
             tracing::warn!(error = %e, "verify agent failed; leaving draft ready for human approval");
-            let _ = record_checkpoint(
+            let cp = record_checkpoint(
                 h,
                 run,
                 branch_id,
@@ -566,6 +792,7 @@ async fn run_verify_review(
                 t_v.elapsed().as_millis() as i64,
             )
             .await;
+            (cp, None)
         }
     }
 }

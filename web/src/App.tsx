@@ -78,6 +78,7 @@ interface ChatMsg {
   role: 'user' | 'assistant';
   content: string;
   meta?: string;
+  tools?: { tool: string; ok: boolean; summary: string }[];
 }
 
 function FlowCanvasInner({
@@ -178,6 +179,7 @@ export default function App() {
   const [chatMsgs, setChatMsgs] = useState<ChatMsg[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [chatSearch, setChatSearch] = useState(false);
+  const [chatExecTools, setChatExecTools] = useState(true);
   const [chatBusy, setChatBusy] = useState(false);
 
   useEffect(() => {
@@ -837,7 +839,13 @@ export default function App() {
       const res = await fetch('/api/v1/assistant/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-        body: JSON.stringify({ run_id: activeRunId, message: text, history: hist, search_web: chatSearch }),
+        body: JSON.stringify({
+          run_id: activeRunId,
+          message: text,
+          history: hist,
+          search_web: chatSearch,
+          execute_tools: chatExecTools,
+        }),
       });
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
       const reader = res.body.getReader();
@@ -858,8 +866,24 @@ export default function App() {
           }
           if (!data) continue;
           const obj = JSON.parse(data);
+          if (ev === 'tool') {
+            setChatMsgs((prev) =>
+              prev.map((m) =>
+                m.id === aid
+                  ? { ...m, tools: [...(m.tools ?? []), { tool: obj.tool, ok: Boolean(obj.ok), summary: obj.summary || '' }] }
+                  : m
+              )
+            );
+            if (obj.ok && obj.result?.run_id && ['intel_start_article', 'intel_start_image_batch', 'intel_fork_run', 'intel_retry_run'].includes(obj.tool)) {
+              setActiveRunId(String(obj.result.run_id));
+            }
+            if (obj.ok) {
+              void fetchOverview();
+              if (activeRunId) void fetchTrace(activeRunId);
+            }
+          }
           if (ev === 'delta' && obj.delta) setChatMsgs((prev) => prev.map((m) => (m.id === aid ? { ...m, content: m.content + obj.delta } : m)));
-          if (ev === 'done') setChatMsgs((prev) => prev.map((m) => (m.id === aid ? { ...m, meta: `$${Number(obj.cost_usd || 0).toFixed(4)}` } : m)));
+          if (ev === 'done') setChatMsgs((prev) => prev.map((m) => (m.id === aid ? { ...m, meta: `$${Number(obj.cost_usd || 0).toFixed(4)}${obj.tools_executed ? ` · ${obj.tools_executed} 操作` : ''}` } : m)));
           if (ev === 'error') setChatMsgs((prev) => prev.map((m) => (m.id === aid ? { ...m, content: `错误：${obj.error}` } : m)));
         }
       }
@@ -1304,6 +1328,25 @@ export default function App() {
             <div className="asst-msgs">
               {chatMsgs.map((m) => (
                 <div key={m.id} className={`asst-msg ${m.role}`}>
+                  {m.tools && m.tools.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6 }}>
+                      {m.tools.map((t, i) => (
+                        <div
+                          key={`${t.tool}-${i}`}
+                          style={{
+                            fontSize: 11,
+                            padding: '4px 8px',
+                            borderRadius: 6,
+                            background: t.ok ? '#F0FDF4' : '#FEF2F2',
+                            border: `1px solid ${t.ok ? '#BBF7D0' : '#FECACA'}`,
+                            color: t.ok ? '#166534' : '#B91C1C',
+                          }}
+                        >
+                          <strong>{t.ok ? '✓' : '✗'} {t.tool}</strong> · {t.summary}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div>{m.content || (chatBusy && m.role === 'assistant' ? '思考中…' : '')}</div>
                   {m.meta && <div className="asst-meta tabular">{m.meta}</div>}
                 </div>
@@ -1322,10 +1365,16 @@ export default function App() {
                 placeholder="问证据、拟标题、查逻辑薄弱点…"
               />
               <div className="insp-row-between">
-                <label className="asst-check">
-                  <input type="checkbox" checked={chatSearch} onChange={(e) => setChatSearch(e.target.checked)} />
-                  联网追查
-                </label>
+                <div style={{ display: 'flex', gap: 12 }}>
+                  <label className="asst-check">
+                    <input type="checkbox" checked={chatExecTools} onChange={(e) => setChatExecTools(e.target.checked)} />
+                    允许执行操作
+                  </label>
+                  <label className="asst-check">
+                    <input type="checkbox" checked={chatSearch} onChange={(e) => setChatSearch(e.target.checked)} />
+                    联网追查
+                  </label>
+                </div>
                 <button type="button" className="btn-blue" disabled={chatBusy || !chatInput.trim()} onClick={() => void handleChat()}>发送</button>
               </div>
             </div>

@@ -16,6 +16,8 @@ interface RuntimePolicy {
   default_budget_max_tool_calls: number;
   default_budget_max_tokens: number;
   default_budget_max_cost_usd: number;
+  auto_revise_max_rounds: number;
+  auto_generate_cover: boolean;
   writer_prompt: string;
   writer_temperature: number;
   fork_temperature: number;
@@ -216,6 +218,24 @@ export function PolicyPanel({ onUpdated }: Props) {
           <label className="mc-field">
             <span>Max Cost (USD)</span>
             <input className="insp-input tabular" type="number" step="0.1" min={0.05} value={policy.default_budget_max_cost_usd} onChange={(e) => update('default_budget_max_cost_usd', Number(e.target.value))} />
+          </label>
+        </div>
+
+        <strong style={{ fontSize: 12, marginTop: 4 }}>全自动跑到待签发（不跳过人工审批）</strong>
+        <div className="mc-grid-2">
+          <label className="mc-field">
+            <span>自动修订复核轮数 (0–3)</span>
+            <input className="insp-input tabular" type="number" min={0} max={3} value={policy.auto_revise_max_rounds} onChange={(e) => update('auto_revise_max_rounds', Number(e.target.value))} />
+          </label>
+          <label className="mc-field" style={{ justifyContent: 'center' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={policy.auto_generate_cover}
+                onChange={(e) => update('auto_generate_cover', e.target.checked)}
+              />
+              成稿后自动生成封面
+            </span>
           </label>
         </div>
       </div>

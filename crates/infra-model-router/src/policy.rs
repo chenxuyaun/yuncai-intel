@@ -73,6 +73,10 @@ pub struct RuntimePolicy {
     pub default_budget_max_tokens: u64,
     pub default_budget_max_cost_usd: f64,
 
+    // Automation knobs (never bypasses human Ed25519 approval / WeChat push)
+    pub auto_revise_max_rounds: u32,
+    pub auto_generate_cover: bool,
+
     // Core System Prompts & Temperatures
     pub writer_prompt: String,
     pub writer_temperature: f32,
@@ -116,6 +120,8 @@ impl Default for RuntimePolicy {
             default_budget_max_tool_calls: 24,
             default_budget_max_tokens: 250_000,
             default_budget_max_cost_usd: 1.5,
+            auto_revise_max_rounds: 0,
+            auto_generate_cover: false,
             writer_prompt: DEFAULT_WRITER_PROMPT.into(),
             writer_temperature: 0.65,
             fork_temperature: 0.78,
@@ -163,6 +169,7 @@ impl RuntimePolicy {
         self.default_budget_max_tool_calls = self.default_budget_max_tool_calls.clamp(1, 256);
         self.default_budget_max_tokens = self.default_budget_max_tokens.clamp(10_000, 5_000_000);
         self.default_budget_max_cost_usd = self.default_budget_max_cost_usd.clamp(0.05, 50.0);
+        self.auto_revise_max_rounds = self.auto_revise_max_rounds.clamp(0, 3);
 
         let keep = |s: String, fallback: &str| {
             let t = s.trim();
@@ -242,6 +249,8 @@ mod tests {
             decompose_max_chunks: 0,
             decompose_chunk_size: 100,
             image_max_batch: 99,
+            auto_revise_max_rounds: 99,
+            auto_generate_cover: true,
             writer_prompt: "".into(),
             writer_temperature: 5.0,
             ..RuntimePolicy::default()
@@ -255,6 +264,8 @@ mod tests {
         assert_eq!(raw.decompose_max_chunks, 1);
         assert_eq!(raw.decompose_chunk_size, 400);
         assert_eq!(raw.image_max_batch, 8);
+        assert_eq!(raw.auto_revise_max_rounds, 3);
+        assert!(raw.auto_generate_cover);
         assert_eq!(raw.writer_prompt, DEFAULT_WRITER_PROMPT);
         assert_eq!(raw.writer_temperature, 1.5);
 

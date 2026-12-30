@@ -91,6 +91,10 @@ pub struct AssistantMsgDto {
     pub content: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct AssistantChatDto {
     pub run_id: Option<Uuid>,
@@ -99,6 +103,8 @@ pub struct AssistantChatDto {
     pub history: Vec<AssistantMsgDto>,
     #[serde(default)]
     pub search_web: bool,
+    #[serde(default = "default_true")]
+    pub execute_tools: bool,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

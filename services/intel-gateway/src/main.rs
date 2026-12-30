@@ -1,3 +1,4 @@
+mod actions;
 mod auth;
 mod manifest;
 mod redaction;
