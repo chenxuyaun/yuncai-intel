@@ -61,6 +61,7 @@ import { ForkDiffModal } from './components/ForkDiffModal';
 import { CodeBoundaryView } from './components/CodeBoundaryView';
 import { DeploymentView } from './components/DeploymentView';
 import { SettingsDrawer } from './components/SettingsDrawer';
+import { ChatWorkbench } from './components/ChatWorkbench';
 
 const NODE_TYPES = {
   archNode: ArchNodeCard,
@@ -147,6 +148,11 @@ function FlowCanvasInner({
 }
 
 export default function App() {
+  const [viewMode, setViewMode] = useState<'chat' | 'system'>(() => {
+    const h = window.location.hash;
+    if (h === '#trace' || h === '#deployment' || h === '#crates') return 'system';
+    return 'chat';
+  });
   const [lens, setLens] = useState<ViewLens>(() => {
     const h = window.location.hash;
     if (h === '#deployment') return 'deployment';
@@ -157,6 +163,7 @@ export default function App() {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
+  const clearedForNewChatRef = useRef(false);
   useEffect(() => {
     activeRunIdRef.current = activeRunId;
   }, [activeRunId]);
@@ -203,8 +210,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    window.location.hash = `#${lens}`;
-  }, [lens]);
+    window.location.hash = viewMode === 'chat' ? '' : `#${lens}`;
+  }, [lens, viewMode]);
 
   // Honor prefers-reduced-motion
   useEffect(() => {
@@ -248,7 +255,7 @@ export default function App() {
         const d = await o.json();
         const list: RunSummary[] = d.runs ?? [];
         setRuns(list);
-        if (!activeRunId && list.length > 0) setActiveRunId(list[0].id);
+        if (!activeRunId && !clearedForNewChatRef.current && list.length > 0) setActiveRunId(list[0].id);
       }
     } catch {
       setError('无法连接 intel-gateway（127.0.0.1:8088）');
@@ -301,7 +308,7 @@ export default function App() {
           const d = JSON.parse(ev.data);
           if (Array.isArray(d.runs)) {
             setRuns(d.runs);
-            if (!activeRunIdRef.current && d.runs.length > 0) setActiveRunId(d.runs[0].id);
+            if (!activeRunIdRef.current && !clearedForNewChatRef.current && d.runs.length > 0) setActiveRunId(d.runs[0].id);
           }
         } catch {
           /* ignore */
@@ -954,6 +961,7 @@ export default function App() {
               )
             );
             if (obj.ok && obj.result?.run_id && ['intel_start_article', 'intel_start_image_batch', 'intel_start_xhs_card', 'intel_fork_run', 'intel_retry_run'].includes(obj.tool)) {
+              clearedForNewChatRef.current = false;
               setActiveRunId(String(obj.result.run_id));
             }
             if (obj.ok) {
@@ -980,11 +988,113 @@ export default function App() {
     }
   };
 
+  const sharedOverlays = (
+    <>
+      {error && <div className="toast error">{error}</div>}
+      {notice && <div className="toast ok">{notice}</div>}
+      {settingsOpen && (
+        <SettingsDrawer
+          onClose={() => setSettingsOpen(false)}
+          onUpdated={() => {
+            void fetchOverview();
+            if (activeRunId) void fetchTrace(activeRunId);
+          }}
+        />
+      )}
+      {authModalOpen && (
+        <div className="modal-backdrop">
+          <div className="newrun-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="diff-head">
+              <h2>访问令牌验证（GATEWAY_API_TOKEN）</h2>
+            </div>
+            <p className="insp-p-sm">当前网关已启用访问令牌保护，请输入令牌以继续访问（仅存本机浏览器 localStorage）。</p>
+            <input
+              autoFocus
+              type="password"
+              className="insp-input"
+              value={authTokenInput}
+              onChange={(e) => setAuthTokenInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && authTokenInput.trim()) {
+                  setGatewayToken(authTokenInput);
+                  setAuthModalOpen(false);
+                  void fetchOverview();
+                }
+              }}
+              placeholder="粘贴 GATEWAY_API_TOKEN"
+            />
+            <div className="insp-btn-row" style={{ justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn-blue"
+                disabled={!authTokenInput.trim()}
+                onClick={() => {
+                  setGatewayToken(authTokenInput);
+                  setAuthModalOpen(false);
+                  void fetchOverview();
+                }}
+              >
+                保存并连接
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+
+  if (viewMode === 'chat') {
+    return (
+      <>
+        <ChatWorkbench
+          runs={runs}
+          activeRunId={activeRunId}
+          trace={trace}
+          chatMsgs={chatMsgs.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            actions: m.tools?.map((t) => ({ tool: t.tool, ok: t.ok, summary: t.summary })),
+            showSendDraft: Boolean(m.approvalRunId),
+            approvalRunId: m.approvalRunId,
+          }))}
+          chatBusy={chatBusy}
+          actionBusy={busy}
+          onSelectRun={(id) => {
+            clearedForNewChatRef.current = false;
+            setActiveRunId(id);
+          }}
+          onNewChat={() => {
+            clearedForNewChatRef.current = true;
+            setChatMsgs([]);
+            setActiveRunId(null);
+            setTrace(null);
+          }}
+          onSend={(text) => void handleChat(text)}
+          onApproveDraft={() => void handleApprove(true)}
+          onRetry={(rid) => void handleRetryRun(rid)}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSystemView={() => setViewMode('system')}
+          onNotice={setNotice}
+        />
+        {sharedOverlays}
+      </>
+    );
+  }
+
   return (
     <div className="atlas-shell">
       {/* Clean Light Topbar matching 01-运行轨迹.webp */}
       <header className="atlas-topbar">
         <div className="brand-group">
+          <button
+            type="button"
+            className="tool-btn"
+            style={{ marginRight: 6 }}
+            onClick={() => setViewMode('chat')}
+          >
+            ← 返回对话
+          </button>
           <div className="brand-mark">
             <Sparkles size={16} color="#FFFFFF" />
           </div>
