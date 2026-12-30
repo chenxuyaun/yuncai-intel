@@ -24,7 +24,7 @@ type RoleKey = 'extract' | 'draft' | 'verify' | 'assist' | 'image';
 const ROLE_META: { key: RoleKey; label: string; desc: string; purpose: 'chat' | 'image' }[] = [
   { key: 'extract', label: '解构抽取', desc: 'intel-decomposer 结构化提取', purpose: 'chat' },
   { key: 'draft', label: '流式主笔', desc: 'intel-orchestrator 长文成稿', purpose: 'chat' },
-  { key: 'verify', label: '矛盾核验', desc: '逐句核验 / 推理审查', purpose: 'chat' },
+  { key: 'verify', label: '矛盾核验', desc: 'intel-orchestrator 语义复核与去 AI 味', purpose: 'chat' },
   { key: 'assist', label: '助手派生', desc: 'intel-gateway 问答与改写', purpose: 'chat' },
   { key: 'image', label: '封面生图', desc: 'ImageGenPort 封面渲染', purpose: 'image' },
 ];

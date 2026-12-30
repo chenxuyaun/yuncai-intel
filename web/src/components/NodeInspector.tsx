@@ -730,9 +730,36 @@ export function NodeInspector({
               </section>
             )}
 
-            {node.id === 'ed25519' && (
+            {node.id === 'ed25519' && (() => {
+              const latestVerify = [...(trace?.audits ?? [])]
+                .sort((a, b) => b.seq_id - a.seq_id)
+                .find((a) => a.action === 'verify_review_completed');
+              const vp = latestVerify?.payload as
+                | { verdict?: string; issue_count?: number; summary?: string; model?: string; issues?: { type?: string; excerpt?: string; reason?: string }[] }
+                | undefined;
+              return (
               <section className="insp-section">
                 <h3>Ed25519 审批硬闸门</h3>
+                {vp && (
+                  <div className={`insp-invariant-box ${vp.verdict === 'pass' ? 'ok' : ''}`} style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 5 }}>
+                    <div className="insp-row-between" style={{ width: '100%' }}>
+                      <strong>
+                        审校 Agent（verify）：{vp.verdict === 'pass' ? '通过' : '建议修订'}（{vp.issue_count ?? 0} 项）
+                      </strong>
+                      {vp.model && <code style={{ fontSize: 10.5 }}>{vp.model}</code>}
+                    </div>
+                    {vp.summary && <span style={{ fontSize: 11.5 }}>{vp.summary}</span>}
+                    {Array.isArray(vp.issues) && vp.issues.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3, width: '100%', fontSize: 11 }}>
+                        {vp.issues.slice(0, 4).map((it, idx) => (
+                          <div key={idx} style={{ padding: '3px 6px', borderRadius: 6, background: 'rgba(255,255,255,0.7)', border: '1px solid #E2E8F0' }}>
+                            <strong>[{it.type}]</strong> {it.reason}{it.excerpt ? `（「${it.excerpt}」）` : ''}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {approvalInvalidated && (
                   <div className="insp-dual-hash">
                     <div className="insp-why-head" style={{ color: '#B91C1C' }}>
@@ -781,7 +808,8 @@ export function NodeInspector({
                   </div>
                 )}
               </section>
-            )}
+              );
+            })()}
 
             {node.id === 'wechat-draft' && (() => {
               const lastPush = [...(trace?.audits ?? [])]

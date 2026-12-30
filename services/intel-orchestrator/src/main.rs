@@ -33,6 +33,56 @@ const WRITER_PREFIX: &str = r#"你是云说情报首席专栏主笔。只能基�
 2. 凡引用事实、数据或观点必须在句尾标注对应 [E#] 编号。
 3. 严禁编造不在冻结证据包中的编号或统计数据；去除「此外」「值得注意的是」「综上所述」「由此可见」等 AI 模板过渡词。"#;
 
+const REVIEWER_PREFIX: &str = r#"你是严谨的事实核验与去 AI 味审校编辑。只输出合法 JSON 对象，不要附加解释文字：
+{
+  "verdict": "pass" | "revise",
+  "issues": [
+    { "type": "unsupported_claim|ai_tone|contradiction|style", "excerpt": "原文短句", "reason": "具体问题与建议" }
+  ],
+  "summary": "一句话审校结论（不超过60字）"
+}
+检查项：
+1. unsupported_claim：超出冻结证据包范围的事实断言、数据或未标注 [E#] 的关键论断。
+2. contradiction：与证据包原文数值、口径或结论相反的表述。
+3. ai_tone：模板过渡词（如「此外」「值得注意的是」「综上所述」「由此可见」）、空泛拔高。
+若无明显问题则 verdict 为 "pass"，issues 为 []。"#;
+
+#[derive(Debug, serde::Deserialize)]
+struct VerifyIssue {
+    #[serde(default)]
+    r#type: String,
+    #[serde(default)]
+    excerpt: String,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct VerifyReport {
+    #[serde(default = "default_verdict")]
+    verdict: String,
+    #[serde(default)]
+    issues: Vec<VerifyIssue>,
+    #[serde(default)]
+    summary: String,
+}
+
+fn default_verdict() -> String {
+    "pass".into()
+}
+
+fn parse_verify_report(raw: &str) -> Result<VerifyReport, serde_json::Error> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(str::trim)
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    serde_json::from_str::<VerifyReport>(stripped)
+}
+
 struct OrchestratorSvc {
     pg: Arc<PostgresStore>,
     nats: Arc<NatsBus>,
@@ -640,7 +690,7 @@ async fn draft_and_audit(
         if llm_resp.used_fallback { " [fallback]" } else { "" },
         if llm_resp.pricing_unknown { " [未定价]" } else { "" },
     );
-    record_checkpoint(
+    let cp_draft = record_checkpoint(
         h, run, branch_id, parent_cp, "draft_and_review",
         format!(
             "成稿 {} 字，合法引用 {}，虚构引用 {} · 模型 {}",
@@ -651,6 +701,136 @@ async fn draft_and_audit(
         ),
         llm_resp.input_tokens as i64, llm_resp.cached_input_tokens as i64, llm_resp.output_tokens as i64, llm_resp.cost_usd, t2.elapsed().as_millis() as i64,
     ).await;
+
+    // Advisory semantic verification & anti-AI-tone review via ModelRole::Verify.
+    // Non-destructive: records findings in `verify_and_review` checkpoint right before human Ed25519 approval.
+    if h.router.has_ready_provider(ModelRole::Verify).await {
+        let t_v = Instant::now();
+        let _ = h
+            .emit_frame(
+                run.id,
+                "STEP_STARTED",
+                "approval",
+                "审校 Agent（verify 角色）正执行事实边界与去 AI 味复核…",
+                serde_json::json!({}),
+            )
+            .await;
+        let review_prompt = format!(
+            "【冻结证据包】\n{evidence_text}\n\n【待审稿件】\n{}",
+            article.markdown
+        );
+        match h
+            .router
+            .complete(LlmRequest {
+                role: ModelRole::Verify,
+                static_system_prefix: REVIEWER_PREFIX.into(),
+                user_prompt: review_prompt,
+                temperature: 0.1,
+                json_mode: true,
+                prefer_pro: true,
+            })
+            .await
+        {
+            Ok(v_resp) => {
+                run.usage.input_tokens += v_resp.input_tokens;
+                run.usage.cached_input_tokens += v_resp.cached_input_tokens;
+                run.usage.output_tokens += v_resp.output_tokens;
+                run.usage.cost_usd += v_resp.cost_usd;
+
+                let v_model_tag = format!(
+                    "{}/{}{}{}",
+                    v_resp.provider_id,
+                    v_resp.model,
+                    if v_resp.used_fallback { " [fallback]" } else { "" },
+                    if v_resp.pricing_unknown { " [未定价]" } else { "" },
+                );
+                let summary_text = match parse_verify_report(&v_resp.content) {
+                    Ok(rep) => {
+                        let status_label = if rep.verdict.eq_ignore_ascii_case("pass") { "通过" } else { "建议修订" };
+                        let top_issue = rep
+                            .issues
+                            .first()
+                            .map(|i| format!(" · 首项[{}] {}", i.r#type, i.reason.chars().take(36).collect::<String>()))
+                            .unwrap_or_default();
+                        let note = if rep.summary.trim().is_empty() {
+                            format!("发现 {} 项提示", rep.issues.len())
+                        } else {
+                            rep.summary.trim().to_string()
+                        };
+                        let _ = h
+                            .pg
+                            .append_audit_chain(
+                                run.tenant_id,
+                                "verify-agent",
+                                "verify_review_completed",
+                                article.id,
+                                serde_json::json!({
+                                    "verdict": rep.verdict,
+                                    "issue_count": rep.issues.len(),
+                                    "summary": note,
+                                    "issues": rep.issues.iter().take(6).map(|i| serde_json::json!({
+                                        "type": i.r#type,
+                                        "excerpt": i.excerpt,
+                                        "reason": i.reason,
+                                    })).collect::<Vec<_>>(),
+                                    "provider_id": v_resp.provider_id,
+                                    "model": v_resp.model,
+                                    "latency_ms": v_resp.latency_ms,
+                                    "used_fallback": v_resp.used_fallback,
+                                }),
+                            )
+                            .await;
+                        format!(
+                            "复核{status_label}（{} 项提示）：{note}{top_issue} · 模型 {v_model_tag}",
+                            rep.issues.len()
+                        )
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "verify agent returned non-JSON report");
+                        format!("审校输出解析失败（未阻断人工审批）· 模型 {v_model_tag}")
+                    }
+                };
+                tracing::info!(
+                    provider_id = %v_resp.provider_id,
+                    model = %v_resp.model,
+                    latency_ms = v_resp.latency_ms,
+                    used_fallback = v_resp.used_fallback,
+                    "orchestrator verified article via model router"
+                );
+                let _ = record_checkpoint(
+                    h,
+                    run,
+                    branch_id,
+                    cp_draft,
+                    "verify_and_review",
+                    summary_text,
+                    v_resp.input_tokens as i64,
+                    v_resp.cached_input_tokens as i64,
+                    v_resp.output_tokens as i64,
+                    v_resp.cost_usd,
+                    t_v.elapsed().as_millis() as i64,
+                )
+                .await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "verify agent failed; leaving draft ready for human approval");
+                let _ = record_checkpoint(
+                    h,
+                    run,
+                    branch_id,
+                    cp_draft,
+                    "verify_and_review",
+                    format!("审校跳过（上游异常：{e}）"),
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    t_v.elapsed().as_millis() as i64,
+                )
+                .await;
+            }
+        }
+    }
 
     run.status = "awaiting_human_approval".into();
     run.updated_at = Utc::now();
@@ -704,4 +884,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serve(addr)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_verify_report_with_and_without_markdown_fences() {
+        let fenced = "```json\n{\"verdict\":\"revise\",\"issues\":[{\"type\":\"ai_tone\",\"excerpt\":\"值得注意的是\",\"reason\":\"改为直接陈述\"}],\"summary\":\"1处AI腔\"}\n```";
+        let r = parse_verify_report(fenced).expect("parse fenced json");
+        assert_eq!(r.verdict, "revise");
+        assert_eq!(r.issues.len(), 1);
+        assert_eq!(r.issues[0].r#type, "ai_tone");
+
+        let plain = r#"{"verdict":"pass","issues":[],"summary":"事实有据，行文克制"}"#;
+        let r2 = parse_verify_report(plain).expect("parse plain json");
+        assert_eq!(r2.verdict, "pass");
+        assert!(r2.issues.is_empty());
+    }
 }

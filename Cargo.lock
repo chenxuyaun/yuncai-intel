@@ -1535,6 +1535,7 @@ dependencies = [
  "infra-wechat",
  "obs-telemetry",
  "ports",
+ "serde",
  "serde_json",
  "shared-kernel",
  "tokio",
