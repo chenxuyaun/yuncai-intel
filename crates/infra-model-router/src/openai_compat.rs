@@ -49,6 +49,9 @@ impl OpenAiCompatEndpoint {
     ) -> Result<Self, PortError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs.clamp(10, 300)))
+            .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(15))
             .build()
             .map_err(|e| PortError::Upstream(e.to_string()))?;
         Ok(Self {
@@ -76,6 +79,17 @@ impl OpenAiCompatEndpoint {
         }
     }
 
+    fn format_reqwest_err(e: &reqwest::Error) -> String {
+        use std::error::Error;
+        let mut msg = e.to_string();
+        let mut src = e.source();
+        while let Some(s) = src {
+            msg.push_str(&format!(" | cause: {s}"));
+            src = s.source();
+        }
+        msg
+    }
+
     async fn post_with_retry(&self, url: &str, body: &Value) -> Result<reqwest::Response, PortError> {
         let mut delay = Duration::from_millis(400);
         for attempt in 0..3 {
@@ -84,10 +98,22 @@ impl OpenAiCompatEndpoint {
             if !self.api_key.is_empty() {
                 req = req.bearer_auth(&self.api_key);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| PortError::Upstream(format!("[{}] 请求失败：{e}", self.provider_id)))?;
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    // Retry transient connection/reset errors (e.g., stale proxy pool socket) without double-billing.
+                    if attempt < 2 && (e.is_connect() || e.is_body()) {
+                        tokio::time::sleep(delay).await;
+                        delay *= 2;
+                        continue;
+                    }
+                    return Err(PortError::Upstream(format!(
+                        "[{}] 请求失败：{}",
+                        self.provider_id,
+                        Self::format_reqwest_err(&e)
+                    )));
+                }
+            };
             let status = resp.status().as_u16();
             if status == 429 && attempt < 2 {
                 tokio::time::sleep(delay).await;
