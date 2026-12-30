@@ -785,7 +785,7 @@ export function NodeInspector({
 
             {node.id === 'wechat-draft' && (() => {
               const lastPush = [...(trace?.audits ?? [])]
-                .reverse()
+                .sort((a, b) => b.seq_id - a.seq_id)
                 .find((a) => a.action === 'wechat_draft_add_only');
               const coverSource = (lastPush?.payload as { cover_source?: string } | undefined)?.cover_source;
               return (
