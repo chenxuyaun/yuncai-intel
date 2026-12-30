@@ -66,9 +66,35 @@ impl WeChatDraftPublisher {
         }
     }
 
-    async fn upload_thumb_bytes(&self, access_token: &str, bytes: &[u8], base_name: &str) -> Result<String, PortError> {
+    /// WeChat `material/add_material?type=image` rejects WebP (`errcode: 40113`).
+    /// Converts WebP (or any non-PNG/JPEG cover) to lossless PNG in pure Rust before uploading.
+    pub fn ensure_wechat_supported_image(bytes: &[u8]) -> Result<(Vec<u8>, &'static str, &'static str), PortError> {
         let (mime, ext) = Self::detect_image_meta(bytes);
-        let part = Part::bytes(bytes.to_vec())
+        if mime == "image/png" || mime == "image/jpeg" {
+            return Ok((bytes.to_vec(), mime, ext));
+        }
+        let dyn_img = image::load_from_memory(bytes)
+            .map_err(|e| PortError::Upstream(format!("解析封面图像（{mime}）失败：{e}")))?;
+        let mut png_out = std::io::Cursor::new(Vec::new());
+        dyn_img
+            .write_to(&mut png_out, image::ImageFormat::Png)
+            .map_err(|e| PortError::Upstream(format!("转码封面为 PNG 失败：{e}")))?;
+        let converted = png_out.into_inner();
+        // If lossless PNG exceeds WeChat's 10MB image cap, fall back to RGB JPEG.
+        if converted.len() > 9 * 1024 * 1024 {
+            let mut jpg_out = std::io::Cursor::new(Vec::new());
+            dyn_img
+                .to_rgb8()
+                .write_to(&mut jpg_out, image::ImageFormat::Jpeg)
+                .map_err(|e| PortError::Upstream(format!("转码封面为 JPEG 失败：{e}")))?;
+            return Ok((jpg_out.into_inner(), "image/jpeg", "jpg"));
+        }
+        Ok((converted, "image/png", "png"))
+    }
+
+    async fn upload_thumb_bytes(&self, access_token: &str, bytes: &[u8], base_name: &str) -> Result<String, PortError> {
+        let (upload_bytes, mime, ext) = Self::ensure_wechat_supported_image(bytes)?;
+        let part = Part::bytes(upload_bytes)
             .file_name(format!("{base_name}.{ext}"))
             .mime_str(mime)
             .map_err(|e| PortError::Upstream(e.to_string()))?;
@@ -428,5 +454,20 @@ mod tests {
         assert_eq!(WeChatDraftPublisher::detect_image_meta(&[0xFF, 0xD8, 0xFF, 0xE0]), ("image/jpeg", "jpg"));
         assert_eq!(WeChatDraftPublisher::detect_image_meta(b"RIFF\x00\x00\x00\x00WEBP"), ("image/webp", "webp"));
         assert_eq!(WeChatDraftPublisher::detect_image_meta(&[0x89, 0x50, 0x4E, 0x47]), ("image/png", "png"));
+    }
+
+    #[test]
+    fn transcodes_webp_to_png_for_wechat_upload() {
+        // Minimal 1x1 WebP image generated dynamically with `image` crate
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([37, 99, 235, 255]));
+        let mut webp_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut webp_buf, image::ImageFormat::WebP)
+            .expect("encode webp");
+        let webp = webp_buf.into_inner();
+        assert_eq!(WeChatDraftPublisher::detect_image_meta(&webp), ("image/webp", "webp"));
+        let (out, mime, ext) = WeChatDraftPublisher::ensure_wechat_supported_image(&webp).expect("transcode");
+        assert_eq!((mime, ext), ("image/png", "png"));
+        assert!(out.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
     }
 }
