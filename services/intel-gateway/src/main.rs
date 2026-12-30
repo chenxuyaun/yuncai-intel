@@ -24,6 +24,7 @@ use domain_core::{audit_article_citations, clean_raw_text, ArticleDraft};
 use infra_clickhouse::ClickHouseClient;
 use infra_deepseek::DeepSeekClient;
 use infra_postgres::PostgresStore;
+use infra_seaweedfs::SeaweedFsStore;
 use obs_telemetry::new_traceparent;
 use ports::{KnowledgeStorePort, LlmPort, LlmRequest, SearchPort};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,7 @@ const ASSISTANT_SYSTEM_PREFIX: &str = r#"你是「云说助手」，直接连接
 #[derive(Clone)]
 struct GatewayState {
     pg: Arc<PostgresStore>,
+    seaweed: Option<Arc<SeaweedFsStore>>,
     ch: Option<Arc<ClickHouseClient>>,
     deepseek: Option<Arc<DeepSeekClient>>,
     http: reqwest::Client,
@@ -110,10 +112,48 @@ struct AssistantChatDto {
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Yuncai Intel Distributed OpenAPI", version = "2.0.0"),
-    paths(health, command_overview, architecture_manifest, start_run, get_run, get_run_trace, fork_run, update_article, decide_approval),
+    paths(health, command_overview, architecture_manifest, preview_snapshot, start_run, get_run, get_run_trace, fork_run, update_article, decide_approval),
     components(schemas(HealthDto, CreateRunDto, ApprovalDto, ForkDto, UpdateArticleDto, AssistantChatDto, AssistantMsgDto))
 )]
 struct ApiDoc;
+
+#[utoipa::path(get, path = "/api/v1/snapshots/{snapshot_id}/preview", responses((status = 200)))]
+async fn preview_snapshot(State(st): State<GatewayState>, Path(snapshot_id): Path<Uuid>) -> impl IntoResponse {
+    let Some(seaweed) = &st.seaweed else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "未配置 SEAWEEDFS_S3_URL" }))).into_response();
+    };
+    let Some((canonical_url, s3_uri, sha256, tier)) = st
+        .pg
+        .get_snapshot_uri(default_tenant_id(), snapshot_id)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "快照不存在" }))).into_response();
+    };
+
+    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+    match seaweed.get_zstd_bounded(&s3_uri, MAX_PREVIEW_BYTES).await {
+        Ok((bytes, truncated)) => {
+            let mut body_val = serde_json::json!({
+                "snapshot_id": snapshot_id,
+                "canonical_url": canonical_url,
+                "s3_bronze_uri": s3_uri,
+                "content_sha256": sha256,
+                "authority_tier": tier,
+                "truncated": truncated,
+                "byte_len": bytes.len(),
+                "text": String::from_utf8_lossy(&bytes).chars().take(12_000).collect::<String>(),
+            });
+            let redaction = redaction::redact_json_value(&mut body_val);
+            if let Some(obj) = body_val.as_object_mut() {
+                obj.insert("redaction_summary".into(), serde_json::to_value(redaction).unwrap_or_default());
+            }
+            (StatusCode::OK, Json(body_val)).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
 
 #[utoipa::path(get, path = "/api/v1/architecture/manifest", responses((status = 200)))]
 async fn architecture_manifest() -> impl IntoResponse {
@@ -644,6 +684,7 @@ async fn handle_ws(mut socket: WebSocket, st: GatewayState) {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     obs_telemetry::init_json_tracing("intel-gateway");
     let pg = Arc::new(PostgresStore::connect_from_env().await?);
+    let seaweed = SeaweedFsStore::from_env().ok().map(Arc::new);
     let ch = ClickHouseClient::from_env().ok().map(Arc::new);
     let deepseek = DeepSeekClient::from_env().ok().map(Arc::new);
     let orchestrator_grpc_url = std::env::var("ORCHESTRATOR_GRPC_URL")
@@ -656,6 +697,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = GatewayState {
         pg,
+        seaweed,
         ch,
         deepseek,
         http,
@@ -667,6 +709,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/health", get(health))
         .route("/openapi.json", get(openapi_json))
         .route("/api/v1/architecture/manifest", get(architecture_manifest))
+        .route("/api/v1/snapshots/{snapshot_id}/preview", get(preview_snapshot))
         .route("/api/v1/command/overview", get(command_overview))
         .route("/api/v1/runs", post(start_run))
         .route("/api/v1/runs/{run_id}", get(get_run))

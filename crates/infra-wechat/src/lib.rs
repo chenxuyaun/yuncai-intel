@@ -173,6 +173,62 @@ impl WeChatDraftPublisher {
         out
     }
 
+    fn escape_html(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    fn format_inline(s: &str) -> String {
+        static BOLD_RE: OnceLock<Regex> = OnceLock::new();
+        static CODE_RE: OnceLock<Regex> = OnceLock::new();
+        let bold_re = BOLD_RE.get_or_init(|| Regex::new(r"\*\*([^*]+)\*\*").expect("bold re"));
+        let code_re = CODE_RE.get_or_init(|| Regex::new(r"`([^`]+)`").expect("code re"));
+
+        let escaped = Self::escape_html(s);
+        let with_bold = bold_re.replace_all(&escaped, "<strong style=\"color:#111827;font-weight:700;\">$1</strong>");
+        code_re
+            .replace_all(
+                &with_bold,
+                "<code style=\"background:#f1f5f9;color:#0f172a;padding:1px 4px;border-radius:4px;font-size:13px;\">$1</code>",
+            )
+            .into_owned()
+    }
+
+    fn render_table(lines: &[&str]) -> String {
+        if lines.len() < 2 {
+            return String::new();
+        }
+        let parse_row = |line: &str| -> Vec<String> {
+            line.trim()
+                .trim_matches('|')
+                .split('|')
+                .map(|c| Self::format_inline(c.trim()))
+                .collect()
+        };
+        let headers = parse_row(lines[0]);
+        let body_start = if lines.len() >= 2 && lines[1].contains("---") { 2 } else { 1 };
+        let th_html: String = headers
+            .iter()
+            .map(|h| format!("<th style=\"padding:7px 9px;border:1px solid #e2e8f0;background:#f8fafc;text-align:left;font-size:13px;color:#0f172a;font-weight:700;\">{h}</th>"))
+            .collect();
+        let mut rows_html = String::new();
+        for row_line in &lines[body_start..] {
+            if row_line.trim().is_empty() {
+                continue;
+            }
+            let cells = parse_row(row_line);
+            let td_html: String = cells
+                .iter()
+                .map(|c| format!("<td style=\"padding:7px 9px;border:1px solid #e2e8f0;font-size:13px;color:#334155;line-height:1.5;\">{c}</td>"))
+                .collect();
+            rows_html.push_str(&format!("<tr>{td_html}</tr>"));
+        }
+        format!(
+            "<table style=\"width:100%;border-collapse:collapse;margin:14px 0;\"><thead><tr>{th_html}</tr></thead><tbody>{rows_html}</tbody></table>"
+        )
+    }
+
     async fn compile_inline_html(&self, access_token: &str, markdown: &str) -> Result<(String, usize), PortError> {
         static IMG_RE: OnceLock<Regex> = OnceLock::new();
         let img_re = IMG_RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)").expect("img re"));
@@ -184,12 +240,37 @@ impl WeChatDraftPublisher {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(h) = trimmed.strip_prefix("## ") {
-                html_parts.push(format!("<h2 style=\"font-size:18px;font-weight:700;color:#2c1d13;margin:18px 0 8px;\">{}</h2>", h.trim()));
+            let lines: Vec<&str> = trimmed.lines().collect();
+            if let Some(h) = trimmed.strip_prefix("### ") {
+                html_parts.push(format!("<h3 style=\"font-size:16px;font-weight:700;color:#1e293b;margin:14px 0 6px;\">{}</h3>", Self::format_inline(h.trim())));
+            } else if let Some(h) = trimmed.strip_prefix("## ") {
+                html_parts.push(format!("<h2 style=\"font-size:18px;font-weight:700;color:#111827;margin:20px 0 8px;padding-bottom:4px;border-bottom:1px solid #e2e8f0;\">{}</h2>", Self::format_inline(h.trim())));
             } else if let Some(h) = trimmed.strip_prefix("# ") {
-                html_parts.push(format!("<h1 style=\"font-size:21px;font-weight:800;color:#2c1d13;margin:16px 0 10px;\">{}</h1>", h.trim()));
+                html_parts.push(format!("<h1 style=\"font-size:21px;font-weight:800;color:#111827;margin:16px 0 10px;\">{}</h1>", Self::format_inline(h.trim())));
+            } else if lines.len() >= 2 && lines[0].trim_start().starts_with('|') && lines[1].contains("---") {
+                html_parts.push(Self::render_table(&lines));
+            } else if lines.iter().all(|l| l.trim_start().starts_with("> ")) {
+                let inner = lines
+                    .iter()
+                    .map(|l| Self::format_inline(l.trim_start().trim_start_matches("> ")))
+                    .collect::<Vec<_>>()
+                    .join("<br/>");
+                html_parts.push(format!("<blockquote style=\"margin:14px 0;padding:10px 14px;border-left:3px solid #0d9488;background:#f8fafc;color:#334155;font-size:14px;line-height:1.7;\">{inner}</blockquote>"));
+            } else if lines.iter().all(|l| {
+                let t = l.trim_start();
+                t.starts_with("- ") || t.starts_with("* ")
+            }) {
+                let items: String = lines
+                    .iter()
+                    .map(|l| {
+                        let t = l.trim_start();
+                        let content = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).unwrap_or(t);
+                        format!("<li style=\"margin:4px 0;font-size:15px;line-height:1.75;color:#222;\">{}</li>", Self::format_inline(content))
+                    })
+                    .collect();
+                html_parts.push(format!("<ul style=\"margin:10px 0;padding-left:20px;\">{items}</ul>"));
             } else if let Some(cap) = img_re.captures(trimmed) {
-                let alt = cap.get(1).map(|m| m.as_str()).unwrap_or("配图");
+                let alt = Self::escape_html(cap.get(1).map(|m| m.as_str()).unwrap_or("配图"));
                 let raw_url = cap.get(2).map(|m| m.as_str()).unwrap_or_default();
                 let cdn_url = if raw_url.contains("mmbiz.qpic.cn") {
                     raw_url.to_string()
@@ -200,10 +281,10 @@ impl WeChatDraftPublisher {
                 };
                 html_parts.push(format!("<p style=\"text-align:center;margin:12px 0;\"><img src=\"{cdn_url}\" alt=\"{alt}\" style=\"max-width:100%;border-radius:8px;\"/></p>"));
             } else {
-                html_parts.push(format!("<p style=\"font-size:15px;line-height:1.8;color:#222;margin:10px 0;\">{}</p>", trimmed.replace('\n', "<br/>")));
+                html_parts.push(format!("<p style=\"font-size:15px;line-height:1.85;color:#222;margin:10px 0;\">{}</p>", Self::format_inline(trimmed).replace('\n', "<br/>")));
             }
         }
-        Ok((format!("<section>{}</section>", html_parts.join("")), uploaded))
+        Ok((format!("<section style=\"font-family:-apple-system,PingFang SC,Microsoft YaHei,sans-serif;\">{}</section>", html_parts.join("")), uploaded))
     }
 }
 
@@ -287,5 +368,17 @@ mod tests {
         let s = WeChatDraftPublisher::truncate_utf8_bytes("云说专栏主笔组", 16);
         assert!(s.len() <= 16);
         assert!(std::str::from_utf8(s.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn renders_markdown_table_and_inline_styles() {
+        let tbl = WeChatDraftPublisher::render_table(&[
+            "| 维度 | 方案 |",
+            "|---|---|",
+            "| **存储** | `SeaweedFS` |",
+        ]);
+        assert!(tbl.contains("<table"));
+        assert!(tbl.contains("<strong"));
+        assert!(tbl.contains("<code"));
     }
 }

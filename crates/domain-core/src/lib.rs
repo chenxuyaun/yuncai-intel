@@ -24,10 +24,26 @@ impl SourceAuthorityTier {
             .unwrap_or_default();
         if host.ends_with(".gov.cn")
             || host.ends_with(".edu.cn")
-            || host.ends_with("arxiv.org")
-            || host.ends_with("w3.org")
-            || host.ends_with("ietf.org")
-            || host.ends_with("github.com")
+            || host.ends_with(".gov")
+            || host.ends_with(".edu")
+            || host == "arxiv.org"
+            || host.ends_with(".arxiv.org")
+            || host == "zenodo.org"
+            || host.ends_with(".zenodo.org")
+            || host == "doi.org"
+            || host.ends_with(".w3.org")
+            || host.ends_with(".ietf.org")
+            || host == "w3.org"
+            || host == "ietf.org"
+            || host == "github.com"
+            || host == "crates.io"
+            || host.ends_with("rust-lang.org")
+            || host == "docs.rs"
+            || host.ends_with("postgresql.org")
+            || host.ends_with("nats.io")
+            || host == "nature.com"
+            || host == "ieee.org"
+            || host == "acm.org"
             || host.starts_with("docs.")
             || host.starts_with("api-docs.")
         {
@@ -39,8 +55,13 @@ impl SourceAuthorityTier {
             || host.ends_with("caict.ac.cn")
             || host.ends_with("36kr.com")
             || host.ends_with("infoq.cn")
+            || host.ends_with("infoq.com")
             || host.ends_with("reuters.com")
             || host.ends_with("bloomberg.com")
+            || host.ends_with("techcrunch.com")
+            || host.ends_with("arstechnica.com")
+            || host.ends_with("theverge.com")
+            || host.ends_with("wired.com")
         {
             return Self::Tier2Mainstream;
         }

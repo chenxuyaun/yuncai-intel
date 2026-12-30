@@ -219,6 +219,31 @@ impl PostgresStore {
         }))
     }
 
+    pub async fn get_snapshot_uri(
+        &self,
+        tenant_id: Uuid,
+        snapshot_id: Uuid,
+    ) -> Result<Option<(String, String, String, i16)>, PortError> {
+        let row = sqlx::query(
+            "SELECT canonical_url, s3_bronze_uri, content_sha256, authority_tier
+             FROM raw_snapshots
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(snapshot_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| PortError::Storage(format!("查询快照 URI 失败：{e}")))?;
+        Ok(row.map(|r| {
+            (
+                r.get("canonical_url"),
+                r.get("s3_bronze_uri"),
+                r.get("content_sha256"),
+                r.get("authority_tier"),
+            )
+        }))
+    }
+
     pub async fn count_documents_for_topic(&self, tenant_id: Uuid, topic_id: Uuid) -> Result<i64, PortError> {
         let row = sqlx::query("SELECT count(*) AS cnt FROM documents WHERE tenant_id = $1 AND topic_id = $2")
             .bind(tenant_id)

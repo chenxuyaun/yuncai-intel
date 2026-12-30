@@ -72,6 +72,35 @@ export function NodeInspector({
   const [tab, setTab] = useState<TabId>('summary');
   const [claimFilter, setClaimFilter] = useState('');
   const [forkNote, setForkNote] = useState('');
+  const [previewSnapId, setPreviewSnapId] = useState<string | null>(null);
+  const [previewData, setPreviewData] = useState<{ text: string; byte_len: number; truncated: boolean; masked: number } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  const toggleSnapPreview = async (snapId: string) => {
+    if (previewSnapId === snapId) {
+      setPreviewSnapId(null);
+      setPreviewData(null);
+      return;
+    }
+    setPreviewSnapId(snapId);
+    setPreviewLoading(true);
+    setPreviewData(null);
+    try {
+      const res = await fetch(`/api/v1/snapshots/${encodeURIComponent(snapId)}/preview`);
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      setPreviewData({
+        text: d.text ?? '',
+        byte_len: d.byte_len ?? 0,
+        truncated: Boolean(d.truncated),
+        masked: d.redaction_summary?.masked_count ?? 0,
+      });
+    } catch (e) {
+      setPreviewData({ text: `预览失败：${e instanceof Error ? e.message : ''}`, byte_len: 0, truncated: false, masked: 0 });
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
 
   const upstream = useMemo(
     () => ARCH_EDGES.filter((e) => e.to === node.id).map((e) => ARCH_NODES.find((n) => n.id === e.from)).filter(Boolean) as ArchNodeDef[],
@@ -321,7 +350,21 @@ export function NodeInspector({
                     {trace!.snapshots.map((s) => (
                       <div key={s.id} className="insp-item">
                         <code className="insp-mono-wrap">{s.s3_bronze_uri}</code>
-                        <span className="insp-muted">内容寻址 · Zstd · {fmtTime(s.fetched_at)}</span>
+                        <div className="insp-row-between">
+                          <span className="insp-muted">内容寻址 · Zstd · {fmtTime(s.fetched_at)}</span>
+                          <button type="button" className="link-btn" onClick={() => void toggleSnapPreview(s.id)}>
+                            {previewSnapId === s.id ? '收起预览' : '预览原文'}
+                          </button>
+                        </div>
+                        {previewSnapId === s.id && (
+                          <div className="insp-article" style={{ maxHeight: 200 }}>
+                            {previewLoading
+                              ? '受限解压并脱敏中（上限 256 KB）…'
+                              : previewData
+                                ? `[${previewData.byte_len} B${previewData.truncated ? ' · 已截断' : ''} · 脱敏 ${previewData.masked} 项]\n\n${previewData.text}`
+                                : ''}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

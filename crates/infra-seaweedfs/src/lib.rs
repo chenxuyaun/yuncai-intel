@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use ports::{PortError, SnapshotStorePort};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use uuid::Uuid;
 
 /// Real SeaweedFS S3 Bronze snapshot store (replaces EOL MinIO CE).
@@ -29,6 +29,43 @@ impl SeaweedFsStore {
             .map_err(|_| PortError::MissingConfig("必须配置 SEAWEEDFS_S3_URL（例如 http://127.0.0.1:8333）".into()))?;
         let bucket = std::env::var("SEAWEEDFS_BUCKET").unwrap_or_else(|_| "intel-bronze".into());
         Ok(Self::new(ep, bucket))
+    }
+
+    /// Bounded Zstd decompression preventing zip-bomb memory exhaustion during inspection previews.
+    /// Returns `(decompressed_bytes, truncated)`.
+    pub async fn get_zstd_bounded(&self, uri: &str, max_bytes: usize) -> Result<(Vec<u8>, bool), PortError> {
+        let key = uri
+            .strip_prefix(&format!("s3://{}/", self.bucket))
+            .ok_or_else(|| PortError::Storage(format!("无效快照 URI：{uri}")))?;
+        let url = format!("{}/{}/{key}", self.s3_endpoint, self.bucket);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| PortError::Storage(format!("SeaweedFS GET 快照失败：{e}")))?;
+        if !resp.status().is_success() {
+            return Err(PortError::Storage(format!(
+                "SeaweedFS GET 快照返回 HTTP {}",
+                resp.status()
+            )));
+        }
+        let compressed = resp
+            .bytes()
+            .await
+            .map_err(|e| PortError::Storage(format!("读取 SeaweedFS 响应失败：{e}")))?;
+        let decoder = zstd::stream::read::Decoder::new(Cursor::new(&compressed[..]))
+            .map_err(|e| PortError::Storage(format!("Zstd 解码器初始化失败：{e}")))?;
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        decoder
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| PortError::Storage(format!("Zstd 受限解压失败：{e}")))?;
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        }
+        Ok((buf, truncated))
     }
 
     pub async fn ensure_bucket(&self) -> Result<(), PortError> {

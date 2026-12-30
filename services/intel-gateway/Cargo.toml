@@ -12,6 +12,7 @@ domain-core.workspace = true
 infra-clickhouse.workspace = true
 infra-deepseek.workspace = true
 infra-postgres.workspace = true
+infra-seaweedfs.workspace = true
 obs-telemetry.workspace = true
 ports.workspace = true
 regex.workspace = true

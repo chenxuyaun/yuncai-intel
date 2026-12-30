@@ -1,0 +1,11 @@
+disallowed-types = [
+    { path = "std::fs::File", reason = "domain-core must remain zero-I/O" },
+    { path = "std::net::TcpStream", reason = "domain-core must remain zero-I/O" },
+    { path = "std::process::Command", reason = "domain-core must remain zero-I/O" },
+]
+disallowed-methods = [
+    { path = "std::fs::read", reason = "domain-core must remain zero-I/O" },
+    { path = "std::fs::read_to_string", reason = "domain-core must remain zero-I/O" },
+    { path = "std::fs::write", reason = "domain-core must remain zero-I/O" },
+    { path = "std::time::SystemTime::now", reason = "inject time via domain/port boundaries" },
+]
