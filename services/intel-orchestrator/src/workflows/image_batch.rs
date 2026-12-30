@@ -186,14 +186,18 @@ pub(crate) async fn execute_image_batch(
 
     let t1 = Instant::now();
     let mut images = Vec::new();
+    let mut failures = Vec::new();
     let mut last_model_tag = String::new();
     let mut any_pricing_unknown = false;
     let mut total_gen_cost = 0.0f64;
 
     for (idx, p) in prompts.iter().enumerate() {
-        run.usage.enforce(&run.budget).map_err(|e| e.to_string())?;
+        if let Err(e) = run.usage.enforce(&run.budget) {
+            failures.push(serde_json::json!({ "index": idx + 1, "error": e.to_string() }));
+            break;
+        }
         run.usage.tool_calls_used += 1;
-        let res = h
+        let gen_res = match h
             .router
             .generate(ImageGenRequest {
                 prompt: p.clone(),
@@ -201,15 +205,52 @@ pub(crate) async fn execute_image_batch(
                 style_hint: input.style_hint.clone(),
             })
             .await
-            .map_err(|e| format!("第 {} 张生图失败：{e}", idx + 1))?;
+        {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                let msg = e.to_string();
+                let transient = msg.contains("timed out")
+                    || msg.contains("reset")
+                    || msg.contains("connect")
+                    || msg.contains("502")
+                    || msg.contains("503")
+                    || msg.contains("504");
+                if transient {
+                    tracing::warn!(run_id = %run.id, index = idx + 1, error = %msg, "retrying image generation once after transient failure");
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    h.router
+                        .generate(ImageGenRequest {
+                            prompt: p.clone(),
+                            size: input.size.clone(),
+                            style_hint: input.style_hint.clone(),
+                        })
+                        .await
+                } else {
+                    Err(e)
+                }
+            }
+        };
+
+        let res = match gen_res {
+            Ok(r) => r,
+            Err(e) => {
+                let err_msg = format!("第 {} 张生图失败：{e}", idx + 1);
+                tracing::warn!(run_id = %run.id, error = %err_msg, "image slot failed; preserving completed images");
+                failures.push(serde_json::json!({ "index": idx + 1, "error": err_msg }));
+                continue;
+            }
+        };
 
         let ct = detect_image_content_type(&res.bytes);
         let image_id = Uuid::now_v7();
         let key = format!("{}/studio/{}/{}", run.tenant_id, run.id, image_id);
-        let s3_uri = seaweed
-            .put_raw_object(&key, ct, &res.bytes)
-            .await
-            .map_err(|e| format!("写入 SeaweedFS 失败：{e}"))?;
+        let s3_uri = match seaweed.put_raw_object(&key, ct, &res.bytes).await {
+            Ok(u) => u,
+            Err(e) => {
+                failures.push(serde_json::json!({ "index": idx + 1, "error": format!("写入 SeaweedFS 失败：{e}") }));
+                continue;
+            }
+        };
 
         run.usage.cost_usd += res.estimated_cost_usd;
         total_gen_cost += res.estimated_cost_usd;
@@ -231,6 +272,36 @@ pub(crate) async fn execute_image_batch(
             "estimated_cost_usd": res.estimated_cost_usd,
             "pricing_unknown": res.pricing_unknown,
         }));
+
+        // Persist incrementally so completed images appear live and are never lost if a later slot fails.
+        run.artifact_json = Some(serde_json::json!({
+            "kind": WORKFLOW_KIND_IMAGE_BATCH,
+            "expanded_prompts": prompts,
+            "size": input.size,
+            "images": images,
+            "failures": failures,
+            "created_at": Utc::now(),
+        }));
+        run.updated_at = Utc::now();
+        let _ = h.pg.upsert_run(run).await;
+        let _ = h
+            .emit_frame(
+                run.id,
+                "STATE_DELTA",
+                "seaweedfs-studio",
+                &format!("已完成第 {}/{} 张并归档至 SeaweedFS", images.len(), prompts.len()),
+                serde_json::json!({ "done": images.len(), "total": prompts.len() }),
+            )
+            .await;
+    }
+
+    if images.is_empty() {
+        let msg = failures
+            .first()
+            .and_then(|f| f.get("error").and_then(|v| v.as_str()))
+            .unwrap_or("所有图片生成均失败")
+            .to_string();
+        return Err(msg);
     }
 
     let artifact = serde_json::json!({
@@ -238,10 +309,16 @@ pub(crate) async fn execute_image_batch(
         "expanded_prompts": prompts,
         "size": input.size,
         "images": images,
+        "failures": failures,
         "created_at": Utc::now(),
     });
     run.artifact_json = Some(artifact);
 
+    let fail_note = if failures.is_empty() {
+        String::new()
+    } else {
+        format!("（{} 张失败已保留成功图）", failures.len())
+    };
     let _ = record_checkpoint(
         h,
         run,
@@ -249,7 +326,8 @@ pub(crate) async fn execute_image_batch(
         cp_expand,
         "generate_images",
         format!(
-            "生成并归档 {} 张图片 · {}{}",
+            "生成并归档 {}/{} 张图片{fail_note} · {}{}",
+            images.len(),
             prompts.len(),
             last_model_tag,
             if any_pricing_unknown { " [未定价]" } else { "" }
@@ -270,7 +348,8 @@ pub(crate) async fn execute_image_batch(
             "studio_images_generated",
             run.id,
             serde_json::json!({
-                "count": prompts.len(),
+                "succeeded": images.len(),
+                "failed": failures.len(),
                 "size": input.size,
                 "model": last_model_tag,
             }),
@@ -278,14 +357,19 @@ pub(crate) async fn execute_image_batch(
         .await;
 
     run.status = "completed".into();
+    run.error = if failures.is_empty() {
+        None
+    } else {
+        Some(format!("部分成功：{}/{} 张完成（其余超时/失败）", images.len(), prompts.len()))
+    };
     run.updated_at = Utc::now();
     h.pg.upsert_run(run).await.map_err(|e| e.to_string())?;
     h.emit_frame(
         run.id,
         "RUN_FINISHED",
         "seaweedfs-studio",
-        &format!("已完成 {} 张图片生成与 SeaweedFS 归档", prompts.len()),
-        serde_json::json!({ "count": prompts.len() }),
+        &format!("已完成 {}/{} 张图片生成与 SeaweedFS 归档{fail_note}", images.len(), prompts.len()),
+        serde_json::json!({ "count": images.len(), "failed": failures.len() }),
     )
     .await?;
     Ok(())

@@ -36,6 +36,7 @@ pub struct OpenAiCompatEndpoint {
     pub base_url: String,
     pub api_key: String,
     pub http: reqwest::Client,
+    pub image_http: reqwest::Client,
     pub limiter: Arc<QpsLimiter>,
 }
 
@@ -47,10 +48,21 @@ impl OpenAiCompatEndpoint {
         qps_limit: f64,
         timeout_secs: u64,
     ) -> Result<Self, PortError> {
+        let timeout = Duration::from_secs(timeout_secs.clamp(10, 300));
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs.clamp(10, 300)))
+            .timeout(timeout)
             .connect_timeout(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(15))
+            .build()
+            .map_err(|e| PortError::Upstream(e.to_string()))?;
+        // Dedicated client for slow image generation: disables idle keep-alive reuse so
+        // back-to-back calls through TUN/fake-IP proxies never hang on a stale socket.
+        let image_http = reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(0)
+            .http1_only()
             .tcp_keepalive(Duration::from_secs(15))
             .build()
             .map_err(|e| PortError::Upstream(e.to_string()))?;
@@ -59,6 +71,7 @@ impl OpenAiCompatEndpoint {
             base_url: base_url.trim().trim_end_matches('/').to_string(),
             api_key: api_key.trim().to_string(),
             http,
+            image_http,
             limiter: Arc::new(QpsLimiter::new(qps_limit)),
         })
     }
@@ -131,6 +144,51 @@ impl OpenAiCompatEndpoint {
             return Ok(resp);
         }
         Err(PortError::Upstream(format!("[{}] 持续返回 429 限流", self.provider_id)))
+    }
+
+    async fn post_image_fresh(&self, url: &str, body: &Value) -> Result<reqwest::Response, PortError> {
+        let mut delay = Duration::from_millis(600);
+        for attempt in 0..2 {
+            self.limiter.acquire().await;
+            let mut req = self
+                .image_http
+                .post(url)
+                .header(reqwest::header::CONNECTION, "close")
+                .json(body);
+            if !self.api_key.is_empty() {
+                req = req.bearer_auth(&self.api_key);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt == 0 && (e.is_connect() || e.is_body()) {
+                        tokio::time::sleep(delay).await;
+                        delay *= 2;
+                        continue;
+                    }
+                    return Err(PortError::Upstream(format!(
+                        "[{}] 请求失败：{}",
+                        self.provider_id,
+                        Self::format_reqwest_err(&e)
+                    )));
+                }
+            };
+            let status = resp.status().as_u16();
+            if matches!(status, 429 | 502 | 503 | 504) && attempt == 0 {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if !resp.status().is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                let short: String = txt.chars().take(180).collect();
+                return Err(PortError::Upstream(format!(
+                    "[{}] HTTP {status}: {short}",
+                    self.provider_id
+                )));
+            }
+            return Ok(resp);
+        }
+        Err(PortError::Upstream(format!("[{}] 生图请求重试后仍失败", self.provider_id)))
     }
 
     pub async fn complete(
@@ -297,7 +355,7 @@ impl OpenAiCompatEndpoint {
             "n": 1,
             "response_format": "b64_json"
         });
-        let resp = self.post_with_retry(&self.images_url(), &body).await?;
+        let resp = self.post_image_fresh(&self.images_url(), &body).await?;
         let data: Value = resp
             .json()
             .await
