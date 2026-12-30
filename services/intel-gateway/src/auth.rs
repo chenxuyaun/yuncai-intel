@@ -51,7 +51,36 @@ pub fn is_protected_path(path: &str) -> bool {
     path.starts_with("/api/") || path == "/mcp" || path.starts_with("/ws/")
 }
 
+pub fn extract_query_token(path: &str, query: Option<&str>) -> Option<String> {
+    let allow_query = path.starts_with("/ws/")
+        || path.ends_with("/stream")
+        || path.ends_with("/cover")
+        || path.contains("/illustrations/")
+        || path.contains("/studio-images/");
+    if !allow_query {
+        return None;
+    }
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == "token" && !v.trim().is_empty() {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(test)]
 pub fn check_request_authorized(expected_token: Option<&str>, path: &str, headers: &HeaderMap) -> bool {
+    check_request_authorized_with_query(expected_token, path, None, headers)
+}
+
+pub fn check_request_authorized_with_query(
+    expected_token: Option<&str>,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> bool {
     let Some(expected) = expected_token.map(str::trim).filter(|s| !s.is_empty()) else {
         // Local single-user mode: no token configured.
         return true;
@@ -59,7 +88,7 @@ pub fn check_request_authorized(expected_token: Option<&str>, path: &str, header
     if !is_protected_path(path) {
         return true;
     }
-    match extract_presented_token(headers) {
+    match extract_presented_token(headers).or_else(|| extract_query_token(path, query)) {
         Some(presented) => constant_time_eq(expected, &presented),
         None => false,
     }
@@ -70,7 +99,8 @@ pub fn check_request_authorized(expected_token: Option<&str>, path: &str, header
 pub async fn gateway_auth_middleware(req: Request, next: Next) -> Response {
     let expected = crate::settings::read_env_value("GATEWAY_API_TOKEN");
     let path = req.uri().path();
-    if !check_request_authorized(expected.as_deref(), path, req.headers()) {
+    let query = req.uri().query();
+    if !check_request_authorized_with_query(expected.as_deref(), path, query, req.headers()) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
@@ -142,5 +172,11 @@ mod tests {
         let mut wrong = HeaderMap::new();
         wrong.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
         assert!(!check_request_authorized(Some("tok-99"), "/api/v1/runs", &wrong));
+
+        // Query token allowed ONLY for browser-native WS / SSE / image URLs.
+        assert!(check_request_authorized_with_query(Some("tok-99"), "/ws/command", Some("token=tok-99"), &empty));
+        assert!(check_request_authorized_with_query(Some("tok-99"), "/api/v1/runs/abc/stream", Some("token=tok-99"), &empty));
+        assert!(check_request_authorized_with_query(Some("tok-99"), "/api/v1/runs/abc/studio-images/img1", Some("token=tok-99"), &empty));
+        assert!(!check_request_authorized_with_query(Some("tok-99"), "/api/v1/settings", Some("token=tok-99"), &empty));
     }
 }

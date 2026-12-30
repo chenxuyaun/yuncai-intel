@@ -4,8 +4,17 @@ import {
   IMAGE_BATCH_EDGES,
   IMAGE_BATCH_LANES,
   IMAGE_BATCH_NODES,
+  XHS_CARD_EDGES,
+  XHS_CARD_LANES,
+  XHS_CARD_NODES,
   type WorkflowKind,
 } from './data/workflowCatalog';
+import {
+  AUTH_REQUIRED_EVENT,
+  getGatewayToken,
+  setGatewayToken,
+  withQueryToken,
+} from './utils/apiAuth';
 import { StudioImagePanel } from './components/StudioImagePanel';
 import {
   Background,
@@ -181,6 +190,14 @@ export default function App() {
   const [chatSearch, setChatSearch] = useState(false);
   const [chatExecTools, setChatExecTools] = useState(true);
   const [chatBusy, setChatBusy] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authTokenInput, setAuthTokenInput] = useState(() => getGatewayToken());
+
+  useEffect(() => {
+    const onAuth = () => setAuthModalOpen(true);
+    window.addEventListener(AUTH_REQUIRED_EVENT, onAuth);
+    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuth);
+  }, []);
 
   useEffect(() => {
     window.location.hash = `#${lens}`;
@@ -261,7 +278,7 @@ export default function App() {
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(`${proto}//${window.location.host}/ws/command`);
+      const socket = new WebSocket(withQueryToken(`${proto}//${window.location.host}/ws/command`));
       current = socket;
       socket.onopen = () => {
         if (!closed && current === socket) setWsLive(true);
@@ -310,6 +327,7 @@ export default function App() {
       'freezing',
       'drafting',
       'expanding_prompt',
+      'planning_cards',
       'generating_images',
     ].includes(trace?.run.status ?? '');
     if (!natsBusy && !runBusy) return;
@@ -323,7 +341,7 @@ export default function App() {
   useEffect(() => {
     if (!activeRunId) return;
     setEvents([]);
-    const es = new EventSource(`/api/v1/runs/${encodeURIComponent(activeRunId)}/stream`);
+    const es = new EventSource(withQueryToken(`/api/v1/runs/${encodeURIComponent(activeRunId)}/stream`));
     const onEv = (ev: MessageEvent) => {
       try {
         const f: EventFrameLite = JSON.parse(ev.data);
@@ -365,8 +383,10 @@ export default function App() {
   );
 
   const isImageRun = trace?.run.workflow_kind === 'image_batch';
-  const activeNodesDef = isImageRun ? IMAGE_BATCH_NODES : ARCH_NODES;
-  const activeEdgesDef = isImageRun ? IMAGE_BATCH_EDGES : ARCH_EDGES;
+  const isXhsRun = trace?.run.workflow_kind === 'xhs_card';
+  const isStudioRun = isImageRun || isXhsRun;
+  const activeNodesDef = isXhsRun ? XHS_CARD_NODES : isImageRun ? IMAGE_BATCH_NODES : ARCH_NODES;
+  const activeEdgesDef = isXhsRun ? XHS_CARD_EDGES : isImageRun ? IMAGE_BATCH_EDGES : ARCH_EDGES;
 
   // Real 1->N fan-out matrix squares for intel-decomposer
   const decomposerFanout = useMemo<FanoutSquare[]>(() => {
@@ -413,6 +433,19 @@ export default function App() {
       return out;
     }
     const st = trace.run.status;
+    if (isXhsRun) {
+      const hasPlan = trace.checkpoints.some((cp) => cp.node_name === 'plan_xhs_cards');
+      const hasGen = trace.checkpoints.some((cp) => cp.node_name === 'generate_xhs_cards');
+      const imgCount = Array.isArray((trace.run.artifact_json as { images?: unknown[] } | null)?.images)
+        ? (trace.run.artifact_json as { images: unknown[] }).images.length
+        : 0;
+      out.gateway = health?.ok ? 'done' : 'error';
+      out.orchestrator = st === 'failed' || st === 'interrupted' ? 'error' : st === 'planned' ? 'active' : 'done';
+      out['xhs-plan'] = hasPlan ? 'done' : st === 'planning_cards' ? 'active' : 'idle';
+      out['xhs-render'] = hasGen ? 'done' : st === 'generating_images' ? 'active' : st === 'failed' || st === 'interrupted' ? 'error' : 'idle';
+      out['xhs-gallery'] = imgCount > 0 ? 'done' : st === 'completed' ? 'done' : 'idle';
+      return out;
+    }
     if (isImageRun) {
       const hasExpandCp = trace.checkpoints.some((cp) => cp.node_name === 'expand_prompt');
       const hasGenCp = trace.checkpoints.some((cp) => cp.node_name === 'generate_images');
@@ -458,7 +491,7 @@ export default function App() {
             : 'idle';
     out['wechat-draft'] = st === 'draft_pushed' ? 'done' : 'idle';
     return out;
-  }, [trace, health, isForkRun, isImageRun, activeNodesDef]);
+  }, [trace, health, isForkRun, isImageRun, isXhsRun, activeNodesDef]);
 
   const nodeMetric = useCallback(
     (id: string): string => {
@@ -522,6 +555,18 @@ export default function App() {
           const imgs = (r.artifact_json as { images?: unknown[] } | null)?.images;
           return Array.isArray(imgs) && imgs.length > 0 ? `${imgs.length} 张已归档` : '待归档';
         }
+        case 'xhs-plan': {
+          const x = cp('plan_xhs_cards');
+          return x ? `${(x.latency_ms / 1000).toFixed(2)}s` : '待策划';
+        }
+        case 'xhs-render': {
+          const x = cp('generate_xhs_cards');
+          return x ? `${(x.latency_ms / 1000).toFixed(2)}s` : '3:4 卡片';
+        }
+        case 'xhs-gallery': {
+          const imgs = (r.artifact_json as { images?: unknown[] } | null)?.images;
+          return Array.isArray(imgs) && imgs.length > 0 ? `${imgs.length} 页套图` : '待归档';
+        }
         default:
           return '—';
       }
@@ -531,14 +576,16 @@ export default function App() {
 
   // Build React Flow nodes & edges
   const flowNodes = useMemo<Node[]>(() => {
-    const laneCols = isImageRun ? 3 : 4;
+    const laneCols = isStudioRun ? 3 : 4;
     const laneInnerW = laneCols * CARD_W + (laneCols - 1) * CARD_GAP_X + LANE_PAD_X * 2;
     const totalLaneW = LANE_RAIL_W + laneInnerW;
     const rowH = showAdr ? 256 : LANE_H;
 
-    const lanesSource = isImageRun
-      ? IMAGE_BATCH_LANES.map((l) => ({ id: l.tag, ...l }))
-      : LANES;
+    const lanesSource = isXhsRun
+      ? XHS_CARD_LANES.map((l) => ({ id: l.tag, ...l }))
+      : isImageRun
+        ? IMAGE_BATCH_LANES.map((l) => ({ id: l.tag, ...l }))
+        : LANES;
     const lanes: Node[] = lanesSource.map((lane, i) => ({
       id: `lane-${lane.id}`,
       type: 'laneNode',
@@ -553,7 +600,7 @@ export default function App() {
       } satisfies LaneNodeData,
     }));
 
-    const focusId = !isImageRun && walkIdx !== null ? WALKTHROUGH_STEPS[walkIdx]?.nodeId : null;
+    const focusId = !isStudioRun && walkIdx !== null ? WALKTHROUGH_STEPS[walkIdx]?.nodeId : null;
     const cards: Node[] = activeNodesDef.map((def) => {
       const yBase = def.row * (rowH + LANE_GAP_Y) + LANE_PAD_Y;
       const x = LANE_RAIL_W + LANE_PAD_X + def.col * (CARD_W + CARD_GAP_X);
@@ -570,14 +617,14 @@ export default function App() {
           showAdr,
           dimmed,
           focused: focusId === def.id,
-          fanout: !isImageRun && def.id === 'decomposer' ? decomposerFanout : undefined,
-          approvalInvalidated: !isImageRun && def.id === 'ed25519' ? Boolean(approvalInvalidated) : false,
+          fanout: !isStudioRun && def.id === 'decomposer' ? decomposerFanout : undefined,
+          approvalInvalidated: !isStudioRun && def.id === 'ed25519' ? Boolean(approvalInvalidated) : false,
         } satisfies ArchNodeData,
       };
     });
 
     return [...lanes, ...cards];
-  }, [nodeMetric, nodeStatuses, selectedNodeId, showAdr, walkIdx, decomposerFanout, approvalInvalidated, isImageRun, activeNodesDef]);
+  }, [nodeMetric, nodeStatuses, selectedNodeId, showAdr, walkIdx, decomposerFanout, approvalInvalidated, isImageRun, isXhsRun, isStudioRun, activeNodesDef]);
 
   const flowEdges = useMemo<Edge[]>(() => {
     const list: Edge[] = activeEdgesDef.map((e) => {
@@ -622,7 +669,7 @@ export default function App() {
     });
 
     // Zero-cost fork bypass edge (routes cleanly in swimlane gap)
-    if (!isImageRun && isForkRun) {
+    if (!isStudioRun && isForkRun) {
       list.push({
         id: 'fork-bypass',
         source: 'orchestrator',
@@ -642,7 +689,7 @@ export default function App() {
       });
     }
     return list;
-  }, [animatePulse, isForkRun, isImageRun, activeEdgesDef, nodeStatuses, approvalInvalidated]);
+  }, [animatePulse, isForkRun, isStudioRun, activeEdgesDef, nodeStatuses, approvalInvalidated]);
 
   const selectedNode = useMemo(
     () => (selectedNodeId ? activeNodesDef.find((n) => n.id === selectedNodeId) ?? null : null),
@@ -680,7 +727,18 @@ export default function App() {
                 expand_prompt: imgExpand,
               },
             }
-          : { title: topicInput.trim(), workflow_kind: 'intel_article', max_sources: 5 };
+          : newRunKind === 'xhs_card'
+            ? {
+                title: topicInput.trim(),
+                workflow_kind: 'xhs_card',
+                input: {
+                  topic: topicInput.trim(),
+                  count: imgCount,
+                  size: imgSize === '1024x576' ? '864x1152' : imgSize,
+                  style_hint: imgStyle.trim() || undefined,
+                },
+              }
+            : { title: topicInput.trim(), workflow_kind: 'intel_article', max_sources: 5 };
       const res = await fetch('/api/v1/runs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -694,7 +752,9 @@ export default function App() {
       setNotice(
         newRunKind === 'image_batch'
           ? `已启动独立生图工作流（${imgCount} 张 · ${imgSize}）`
-          : '已启动 4 服务真分布式采集分析任务'
+          : newRunKind === 'xhs_card'
+            ? `已启动小红书图文套图工作流（${imgCount} 页）`
+            : '已启动 4 服务真分布式采集分析任务'
       );
       await fetchOverview();
     } catch (e) {
@@ -963,7 +1023,7 @@ export default function App() {
             {trace ? `${trace.run.status}` : '待载入任务'}
           </span>
           <span className="sub-sep">·</span>
-          <span className="sub-stat">{isImageRun ? 'image_batch · 5 节点' : '12 节点 · 11 条链路'}</span>
+          <span className="sub-stat">{isXhsRun ? 'xhs_card · 5 节点' : isImageRun ? 'image_batch · 5 节点' : '12 节点 · 11 条链路'}</span>
           {runs.length > 0 && (
             <select
               className="run-select"
@@ -973,8 +1033,9 @@ export default function App() {
             >
               {runs.map((r) => {
                 const isImg = r.workflow_kind === 'image_batch';
+                const isXhs = r.workflow_kind === 'xhs_card';
                 const isFork = r.checkpoints?.some((c) => c.node_name === 'fork_from_bundle');
-                const tag = isImg ? '[生图] ' : isFork ? '[分叉] ' : '[主运行] ';
+                const tag = isXhs ? '[小红书] ' : isImg ? '[生图] ' : isFork ? '[分叉] ' : '[主运行] ';
                 return (
                   <option key={r.id} value={r.id}>
                     {tag}
@@ -1130,7 +1191,7 @@ export default function App() {
           )}
         </div>
 
-        {isImageRun && trace && lens !== 'crates' ? (
+        {isStudioRun && trace && lens !== 'crates' ? (
           <StudioImagePanel
             trace={trace}
             busy={busy}
@@ -1233,7 +1294,14 @@ export default function App() {
                 className={`tool-btn ${newRunKind === 'image_batch' ? 'active' : ''}`}
                 onClick={() => setNewRunKind('image_batch')}
               >
-                独立生图（image_batch）
+                独立生图
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${newRunKind === 'xhs_card' ? 'active' : ''}`}
+                onClick={() => setNewRunKind('xhs_card')}
+              >
+                小红书套图
               </button>
             </div>
             <input
@@ -1247,10 +1315,12 @@ export default function App() {
               placeholder={
                 newRunKind === 'image_batch'
                   ? '描述画面主题，例如：晨雾中的极简木质书房，自然光透进百叶窗'
-                  : '例如：2026 Rust AI 智能体可靠性与成本架构趋势'
+                  : newRunKind === 'xhs_card'
+                    ? '输入小红书笔记主题，例如：Rust 入门最容易踩的 3 个坑'
+                    : '例如：2026 Rust AI 智能体可靠性与成本架构趋势'
               }
             />
-            {newRunKind === 'image_batch' && (
+            {(newRunKind === 'image_batch' || newRunKind === 'xhs_card') && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -1286,7 +1356,7 @@ export default function App() {
             <div className="insp-btn-row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="tool-btn" onClick={() => setNewRunOpen(false)}>取消</button>
               <button type="button" className="btn-blue" disabled={busy || !topicInput.trim()} onClick={() => void handleLaunch()}>
-                {busy ? '启动中…' : newRunKind === 'image_batch' ? '启动生图工作流' : '启动分布式任务'}
+                {busy ? '启动中…' : newRunKind === 'image_batch' ? '启动生图工作流' : newRunKind === 'xhs_card' ? '启动小红书套图' : '启动分布式任务'}
               </button>
             </div>
           </div>
@@ -1305,6 +1375,47 @@ export default function App() {
             if (activeRunId) void fetchTrace(activeRunId);
           }}
         />
+      )}
+
+      {/* Gateway Token Login Modal (shown automatically only when backend returns 401) */}
+      {authModalOpen && (
+        <div className="modal-backdrop">
+          <div className="newrun-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="diff-head">
+              <h2>访问令牌验证（GATEWAY_API_TOKEN）</h2>
+            </div>
+            <p className="insp-p-sm">当前网关已启用访问令牌保护，请输入令牌以继续访问 API、SSE 与 WebSocket（仅存本机浏览器 localStorage）。</p>
+            <input
+              autoFocus
+              type="password"
+              className="insp-input"
+              value={authTokenInput}
+              onChange={(e) => setAuthTokenInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && authTokenInput.trim()) {
+                  setGatewayToken(authTokenInput);
+                  setAuthModalOpen(false);
+                  void fetchOverview();
+                }
+              }}
+              placeholder="粘贴 GATEWAY_API_TOKEN"
+            />
+            <div className="insp-btn-row" style={{ justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn-blue"
+                disabled={!authTokenInput.trim()}
+                onClick={() => {
+                  setGatewayToken(authTokenInput);
+                  setAuthModalOpen(false);
+                  void fetchOverview();
+                }}
+              >
+                保存并连接
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Assistant Drawer */}

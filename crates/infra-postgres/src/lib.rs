@@ -329,7 +329,7 @@ impl PostgresStore {
         let rows = sqlx::query(
             "UPDATE workflow_runs
              SET status = 'interrupted', error = $1, updated_at = now()
-             WHERE status IN ('planned', 'collecting', 'decomposing', 'freezing', 'drafting', 'expanding_prompt', 'generating_images')
+             WHERE status IN ('planned', 'collecting', 'decomposing', 'freezing', 'drafting', 'expanding_prompt', 'planning_cards', 'generating_images')
              RETURNING id",
         )
         .bind(reason)

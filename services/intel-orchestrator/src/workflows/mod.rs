@@ -1,8 +1,10 @@
 pub(crate) mod image_batch;
+pub(crate) mod xhs_card;
 
 use crate::pipeline::{execute_pipeline, OrchestratorHandle};
 use domain_core::{
     parse_workflow_kind, WorkflowRun, WORKFLOW_KIND_IMAGE_BATCH, WORKFLOW_KIND_INTEL_ARTICLE,
+    WORKFLOW_KIND_XHS_CARD,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -57,6 +59,18 @@ impl WorkflowRunner for ImageBatchRunner {
     }
 }
 
+struct XhsCardRunner;
+
+impl WorkflowRunner for XhsCardRunner {
+    fn kind(&self) -> &'static str {
+        WORKFLOW_KIND_XHS_CARD
+    }
+
+    fn run<'a>(&'a self, ctx: WorkflowContext<'a>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move { xhs_card::execute_xhs_card(ctx.handle, ctx.run, ctx.branch_id).await })
+    }
+}
+
 /// Pluggable workflow registry dispatching runs by `workflow_kind`.
 /// Adding a new domain workflow (e.g. `novel_chapter`) only requires implementing `WorkflowRunner`
 /// and adding it here — budget enforcement, checkpoints, startup recovery, and event streaming are shared.
@@ -67,7 +81,11 @@ pub(crate) struct WorkflowRegistry {
 impl WorkflowRegistry {
     pub(crate) fn default_registry() -> Self {
         Self {
-            runners: vec![Box::new(IntelArticleRunner), Box::new(ImageBatchRunner)],
+            runners: vec![
+                Box::new(IntelArticleRunner),
+                Box::new(ImageBatchRunner),
+                Box::new(XhsCardRunner),
+            ],
         }
     }
 

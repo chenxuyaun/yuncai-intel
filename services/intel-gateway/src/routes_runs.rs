@@ -20,7 +20,7 @@ use contracts_proto::intel::v1::{
 use domain_core::{
     audit_article_citations, insert_markdown_image_after_section, parse_verify_report,
     parse_workflow_kind, AgentCheckpoint, ArticleDraft,
-    WORKFLOW_KIND_IMAGE_BATCH, WORKFLOW_KIND_INTEL_ARTICLE,
+    WORKFLOW_KIND_IMAGE_BATCH, WORKFLOW_KIND_INTEL_ARTICLE, WORKFLOW_KIND_XHS_CARD,
 };
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
 use shared_kernel::{default_tenant_id, sha256_hex};
@@ -530,6 +530,13 @@ pub async fn list_workflows(State(st): State<GatewayState>) -> impl IntoResponse
                     "ready": image_ready && seaweed_ready,
                     "expand_ready": assist_ready,
                     "requires": ["image", "seaweedfs"]
+                },
+                {
+                    "kind": WORKFLOW_KIND_XHS_CARD,
+                    "label": "小红书套图",
+                    "description": "文案与分镜策划（Assist）→ 竖版 3:4 套图渲染（ImageGenPort）→ 归档画廊与一键复制",
+                    "ready": assist_ready && image_ready && seaweed_ready,
+                    "requires": ["assist", "image", "seaweedfs"]
                 }
             ]
         })),

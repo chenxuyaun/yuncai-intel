@@ -7,6 +7,7 @@ use contracts_proto::intel::v1::{
 use domain_core::{
     audit_article_citations, insert_markdown_image_after_section, parse_verify_report,
     AgentCheckpoint, ArticleDraft, WORKFLOW_KIND_IMAGE_BATCH, WORKFLOW_KIND_INTEL_ARTICLE,
+    WORKFLOW_KIND_XHS_CARD,
 };
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
 use shared_kernel::{default_tenant_id, sha256_hex};
@@ -52,6 +53,20 @@ pub fn safe_tool_catalog_json() -> serde_json::Value {
                     "expand_prompt": { "type": "boolean" }
                 },
                 "required": ["prompt"]
+            }
+        },
+        {
+            "name": "intel_start_xhs_card",
+            "description": "发起小红书图文套图工作流（文案策划+标签+竖版套图生成归档）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "description": "笔记主题" },
+                    "count": { "type": "integer", "description": "卡片张数 (1-8，默认 3)" },
+                    "size": { "type": "string", "description": "默认 864x1152" },
+                    "style_hint": { "type": "string" }
+                },
+                "required": ["topic"]
             }
         },
         {
@@ -267,6 +282,69 @@ pub async fn execute_safe_tool(
                 "workflow_kind": WORKFLOW_KIND_IMAGE_BATCH,
                 "status": resp.status,
                 "summary": format!("已启动独立生图任务（{count} 张 · {size}）")
+            }))
+        }
+        "intel_start_xhs_card" => {
+            let topic = args
+                .get("topic")
+                .or_else(|| args.get("prompt"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("缺少 topic")?;
+            let policy = st.router.policy().await;
+            let count = args
+                .get("count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3)
+                .clamp(1, policy.image_max_batch.clamp(1, 8) as u64) as u32;
+            let size = args.get("size").and_then(|v| v.as_str()).unwrap_or("864x1152");
+            let style_hint = args.get("style_hint").and_then(|v| v.as_str());
+            let input_val = serde_json::json!({
+                "topic": topic,
+                "count": count,
+                "size": size,
+                "style_hint": style_hint,
+            });
+            let mut client = OrchestratorServiceClient::connect(st.orchestrator_grpc_url.clone())
+                .await
+                .map_err(|e| format!("连接 orchestrator 失败：{e}"))?;
+            let resp = client
+                .start_workflow(StartWorkflowRequest {
+                    tenant_id: default_tenant_id().to_string(),
+                    topic_title: topic.into(),
+                    query: topic.into(),
+                    objective: topic.into(),
+                    max_sources: 1,
+                    budget: Some(ProtoBudget {
+                        max_turns: policy.default_budget_max_turns,
+                        max_tool_calls: policy.default_budget_max_tool_calls,
+                        max_total_tokens: policy.default_budget_max_tokens,
+                        max_cost_usd: policy.default_budget_max_cost_usd,
+                    }),
+                    idempotency_key: Uuid::now_v7().to_string(),
+                    traceparent: obs_telemetry::new_traceparent(),
+                    workflow_kind: WORKFLOW_KIND_XHS_CARD.into(),
+                    input_json: input_val.to_string(),
+                })
+                .await
+                .map_err(|e| e.message().to_string())?
+                .into_inner();
+            let _ = st
+                .pg
+                .append_audit_chain(
+                    default_tenant_id(),
+                    actor,
+                    "agent_tool_start_xhs_card",
+                    Uuid::parse_str(&resp.run_id).unwrap_or_else(|_| Uuid::now_v7()),
+                    input_val,
+                )
+                .await;
+            Ok(serde_json::json!({
+                "run_id": resp.run_id,
+                "workflow_kind": WORKFLOW_KIND_XHS_CARD,
+                "status": resp.status,
+                "summary": format!("已启动小红书图文套图任务《{topic}》（{count} 张）")
             }))
         }
         "intel_fork_run" => {

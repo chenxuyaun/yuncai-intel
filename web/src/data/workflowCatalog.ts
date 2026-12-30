@@ -1,6 +1,6 @@
 import type { ArchEdgeDef, ArchNodeDef } from './archData';
 
-export type WorkflowKind = 'intel_article' | 'image_batch';
+export type WorkflowKind = 'intel_article' | 'image_batch' | 'xhs_card';
 
 export const IMAGE_BATCH_LANES = [
   {
@@ -139,4 +139,107 @@ export const IMAGE_BATCH_EDGES: ArchEdgeDef[] = [
   { id: 'img-e2', from: 'orchestrator', to: 'prompt-expand', label: 'dispatch', sourceHandle: 'bottom', targetHandle: 'top' },
   { id: 'img-e3', from: 'prompt-expand', to: 'image-gen', label: 'prompts[]' },
   { id: 'img-e4', from: 'image-gen', to: 'seaweedfs-studio', label: 'S3 raw + MIME' },
+];
+
+export const XHS_CARD_LANES = [
+  {
+    tag: 'L1',
+    title: '控制面',
+    en: 'Control Plane · 共用网关与注册表',
+    bg: '#F8FAFF',
+    border: '#BFDBFE',
+    badgeBg: '#DBEAFE',
+    badgeInk: '#1D4ED8',
+  },
+  {
+    tag: 'L2',
+    title: '小红书套图',
+    en: 'XHS Card Studio · xhs_card 独立插件',
+    bg: '#FFF5F7',
+    border: '#FBCFE8',
+    badgeBg: '#FCE7F3',
+    badgeInk: '#BE185D',
+  },
+] as const;
+
+export const XHS_CARD_NODES: ArchNodeDef[] = [
+  {
+    ...IMAGE_BATCH_NODES[0],
+    subtitle: '共用入口',
+  },
+  {
+    ...IMAGE_BATCH_NODES[1],
+    solution: '分发至 XhsCardRunner',
+  },
+  {
+    id: 'xhs-plan',
+    lane: 'L2',
+    name: '文案与分镜策划',
+    subtitle: 'ModelRole::Assist',
+    endpoint: 'infra-model-router · JSON 模式',
+    icon: 'pen-line',
+    accent: 'pink',
+    solution: '生成 ≤20 字标题、正文、标签与每页卡片 prompt',
+    solves: '保证多页图文主题统一、节奏完整',
+    abstraction: 'LlmPort (Assist)',
+    whyNot: '复用热配置 derive_xhs_prompt',
+    invariant: 'cards 数组数量严格对齐目标页数。',
+    tech: ['ModelRouter', 'Assist'],
+    crates: ['infra-model-router'],
+    checkpointNames: ['plan_xhs_cards'],
+    sseIds: ['RUN_STARTED'],
+    implStatus: 'LIVE',
+    col: 0,
+    row: 1,
+  },
+  {
+    id: 'xhs-render',
+    lane: 'L2',
+    name: '竖版套图渲染',
+    subtitle: 'ImageGenPort · 3:4 卡片',
+    endpoint: '864×1152 · 短连接重试',
+    icon: 'shield-check',
+    accent: 'amber',
+    solution: '逐页生成并自动重试瞬时故障，保留部分成功',
+    solves: '避免单页超时丢失前面已完成卡片',
+    abstraction: 'ImageGenPort',
+    whyNot: '共用 image_http 短连接防代理挂起',
+    invariant: '每页完成后立即增量写库。',
+    tech: ['ImageGenPort', 'HTTP/1.1'],
+    crates: ['infra-model-router'],
+    checkpointNames: ['generate_xhs_cards'],
+    sseIds: ['RUN_FINISHED'],
+    implStatus: 'LIVE',
+    col: 1,
+    row: 1,
+  },
+  {
+    id: 'xhs-gallery',
+    lane: 'L2',
+    name: '套图与文案包',
+    subtitle: 'SeaweedFS + artifact_json',
+    endpoint: ':8333 · /{tenant}/studio/{run}/{img}',
+    port: 8333,
+    icon: 'database',
+    accent: 'green',
+    solution: '图文一体归档，支持一键复制笔记与逐页下载',
+    solves: '人工复制直发小红书，保持零平台封号风险',
+    abstraction: 'workflow_runs.artifact_json',
+    whyNot: '严守 manual-copy 合规边界',
+    invariant: '仅回传真实字节与 MIME。',
+    tech: ['SeaweedFS', 'manual-copy'],
+    crates: ['infra-seaweedfs', 'infra-postgres'],
+    checkpointNames: [],
+    sseIds: ['RUN_FINISHED'],
+    implStatus: 'LIVE',
+    col: 2,
+    row: 1,
+  },
+];
+
+export const XHS_CARD_EDGES: ArchEdgeDef[] = [
+  { id: 'xhs-e1', from: 'gateway', to: 'orchestrator', label: 'gRPC xhs_card' },
+  { id: 'xhs-e2', from: 'orchestrator', to: 'xhs-plan', label: 'dispatch', sourceHandle: 'bottom', targetHandle: 'top' },
+  { id: 'xhs-e3', from: 'xhs-plan', to: 'xhs-render', label: 'cards[]' },
+  { id: 'xhs-e4', from: 'xhs-render', to: 'xhs-gallery', label: 'S3 raw + copy' },
 ];

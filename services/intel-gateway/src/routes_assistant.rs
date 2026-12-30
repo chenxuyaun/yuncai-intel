@@ -24,6 +24,7 @@ const PLANNER_PREFIX: &str = r#"你是云说情报系统的动作路由器。判
 2. 仅允许调用以下安全工具（最多 3 个）：
    - intel_start_article: { "title": "选题", "max_sources": 5 }
    - intel_start_image_batch: { "prompt": "画面", "count": 1, "size": "1024x576", "style_hint": "可选", "expand_prompt": true }
+   - intel_start_xhs_card: { "topic": "笔记主题", "count": 3, "size": "864x1152", "style_hint": "可选" }
    - intel_fork_run: { "editorial_feedback": "新角度" }
    - intel_revise_article: { "extra_note": "可选要求" }
    - intel_generate_cover: { "prompt": "可选描述", "size": "1280x544" }

@@ -306,6 +306,7 @@ pub struct AgentCheckpoint {
 
 pub const WORKFLOW_KIND_INTEL_ARTICLE: &str = "intel_article";
 pub const WORKFLOW_KIND_IMAGE_BATCH: &str = "image_batch";
+pub const WORKFLOW_KIND_XHS_CARD: &str = "xhs_card";
 
 pub fn default_workflow_kind() -> String {
     WORKFLOW_KIND_INTEL_ARTICLE.into()
@@ -315,7 +316,8 @@ pub fn parse_workflow_kind(raw: &str) -> Result<&'static str, String> {
     match raw.trim() {
         "" | WORKFLOW_KIND_INTEL_ARTICLE => Ok(WORKFLOW_KIND_INTEL_ARTICLE),
         WORKFLOW_KIND_IMAGE_BATCH => Ok(WORKFLOW_KIND_IMAGE_BATCH),
-        other => Err(format!("未知工作流类型：{other}（目前支持 intel_article、image_batch）")),
+        WORKFLOW_KIND_XHS_CARD => Ok(WORKFLOW_KIND_XHS_CARD),
+        other => Err(format!("未知工作流类型：{other}（目前支持 intel_article、image_batch、xhs_card）")),
     }
 }
 
@@ -671,6 +673,7 @@ mod tests {
         assert_eq!(parse_workflow_kind("").unwrap(), WORKFLOW_KIND_INTEL_ARTICLE);
         assert_eq!(parse_workflow_kind("intel_article").unwrap(), WORKFLOW_KIND_INTEL_ARTICLE);
         assert_eq!(parse_workflow_kind("image_batch").unwrap(), WORKFLOW_KIND_IMAGE_BATCH);
+        assert_eq!(parse_workflow_kind("xhs_card").unwrap(), WORKFLOW_KIND_XHS_CARD);
         assert!(parse_workflow_kind("unknown_flow").is_err());
 
         let normalized = ImageBatchInput {

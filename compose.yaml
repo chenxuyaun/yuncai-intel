@@ -17,6 +17,7 @@ services:
     volumes:
       - pg18_data:/var/lib/postgresql
       - ./migrations/postgres/0001_init.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
+      - ./migrations/postgres/0002_workflow_kind.sql:/docker-entrypoint-initdb.d/0002_workflow_kind.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U intel -d yuncai_intel"]
       interval: 5s
@@ -69,6 +70,84 @@ services:
       - "127.0.0.1:7700:7700"
     volumes:
       - meili_data:/meili_data
+
+  intel-ingestor:
+    build: .
+    container_name: yuncai-intel-ingestor
+    profiles: ["full"]
+    command: ["intel-ingestor"]
+    env_file: [".env"]
+    environment:
+      POSTGRES_URL: postgres://intel:${INTEL_PG_PASSWORD:-intel_dev_change_me}@postgres:5432/yuncai_intel
+      NATS_URL: nats://nats:4222
+      SEAWEEDFS_S3_URL: http://seaweedfs:8333
+      INGESTOR_BIND_ADDR: 0.0.0.0:50051
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+      seaweedfs:
+        condition: service_started
+    volumes:
+      - ./.secrets:/app/.secrets
+
+  intel-decomposer:
+    build: .
+    container_name: yuncai-intel-decomposer
+    profiles: ["full"]
+    command: ["intel-decomposer"]
+    env_file: [".env"]
+    environment:
+      POSTGRES_URL: postgres://intel:${INTEL_PG_PASSWORD:-intel_dev_change_me}@postgres:5432/yuncai_intel
+      NATS_URL: nats://nats:4222
+      SEAWEEDFS_S3_URL: http://seaweedfs:8333
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+      seaweedfs:
+        condition: service_started
+    volumes:
+      - ./.secrets:/app/.secrets
+
+  intel-orchestrator:
+    build: .
+    container_name: yuncai-intel-orchestrator
+    profiles: ["full"]
+    command: ["intel-orchestrator"]
+    env_file: [".env"]
+    environment:
+      POSTGRES_URL: postgres://intel:${INTEL_PG_PASSWORD:-intel_dev_change_me}@postgres:5432/yuncai_intel
+      NATS_URL: nats://nats:4222
+      SEAWEEDFS_S3_URL: http://seaweedfs:8333
+      INGESTOR_GRPC_URL: http://intel-ingestor:50051
+      ORCHESTRATOR_BIND_ADDR: 0.0.0.0:50052
+    depends_on:
+      - intel-ingestor
+    volumes:
+      - ./.secrets:/app/.secrets
+
+  intel-gateway:
+    build: .
+    container_name: yuncai-intel-gateway
+    profiles: ["full"]
+    command: ["intel-gateway"]
+    env_file: [".env"]
+    environment:
+      POSTGRES_URL: postgres://intel:${INTEL_PG_PASSWORD:-intel_dev_change_me}@postgres:5432/yuncai_intel
+      NATS_URL: nats://nats:4222
+      NATS_MONITOR_URL: http://nats:8222
+      SEAWEEDFS_S3_URL: http://seaweedfs:8333
+      ORCHESTRATOR_GRPC_URL: http://intel-orchestrator:50052
+      GATEWAY_BIND_ADDR: 0.0.0.0:8088
+    ports:
+      - "127.0.0.1:8088:8088"
+    depends_on:
+      - intel-orchestrator
+    volumes:
+      - ./.secrets:/app/.secrets
 
 volumes:
   pg18_data:
