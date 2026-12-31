@@ -1051,6 +1051,30 @@ export default function App() {
     }
   };
 
+  const handleFillStudioSlot = async (index: number, caption?: string, prompt?: string) => {
+    if (!activeRunId || regenBusyKey) return;
+    setRegenBusyKey(`fill-${index}`);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/runs/${encodeURIComponent(activeRunId)}/studio-images/fill-slot`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ index, caption, prompt }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setNotice(`已补画完成第 ${index} 张图片`);
+      await Promise.all([fetchTrace(activeRunId), fetchOverview()]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : `补画第 ${index} 张失败`);
+    } finally {
+      setRegenBusyKey(null);
+    }
+  };
+
   const handleCancelRun = async (runId?: string) => {
     const targetId = runId || activeRunId;
     if (!targetId || busy) return;
@@ -1307,6 +1331,7 @@ export default function App() {
           onRegenCover={(prompt) => void handleRegenCover(prompt)}
           onRegenIllustration={(imageId, prompt) => void handleRegenIllustration(imageId, prompt)}
           onRegenStudioImage={(imageId, prompt) => void handleRegenStudioImage(imageId, prompt)}
+          onFillStudioSlot={(index, caption, prompt) => void handleFillStudioSlot(index, caption, prompt)}
           onApproveDraft={() => handleApprove(true)}
           onCancel={(rid) => void handleCancelRun(rid)}
           onRetry={(rid) => void handleRetryRun(rid)}

@@ -92,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/runs/{run_id}/illustrations/{image_id}/regenerate", post(routes_edit::regenerate_illustration))
         .route("/api/v1/runs/{run_id}/studio-images/{image_id}", get(routes_runs::get_studio_image))
         .route("/api/v1/runs/{run_id}/studio-images/{image_id}/regenerate", post(routes_edit::regenerate_studio_image))
+        .route("/api/v1/runs/{run_id}/studio-images/fill-slot", post(routes_edit::fill_studio_slot))
         .route("/api/v1/runs/{run_id}/messages", get(routes_edit::get_run_messages))
         .route("/api/v1/runs/{run_id}/article/revisions", get(routes_edit::list_article_revisions))
         .route("/api/v1/runs/{run_id}/article/patch-block", post(routes_edit::patch_article_block))

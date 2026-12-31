@@ -31,6 +31,15 @@ pub struct RegenImageDto {
     pub size: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct FillSlotDto {
+    pub index: usize,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
 fn detect_image_ct(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "image/jpeg"
@@ -704,6 +713,207 @@ pub async fn regenerate_studio_image(
             "ok": true,
             "run_id": run.id,
             "slot_index": slot_pos + 1,
+            "new_image_id": new_image_id,
+            "preview_url": format!("/api/v1/runs/{run_id}/studio-images/{new_image_id}")
+        })),
+    )
+        .into_response()
+}
+
+/// Fills a single failed/missing image slot in an `image_batch` or `xhs_card` run without discarding
+/// already-generated images. Removes the slot from `failures` and clears `run.error` once all succeed.
+pub async fn fill_studio_slot(
+    State(st): State<GatewayState>,
+    Path(run_id): Path<Uuid>,
+    Json(body): Json<FillSlotDto>,
+) -> impl IntoResponse {
+    if body.index == 0 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "图片序号必须 >= 1" }))).into_response();
+    }
+    if !st.router.has_ready_provider(ModelRole::Image).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "未配置可用生图服务（image 角色）" })),
+        )
+            .into_response();
+    }
+    let Some(seaweed) = &st.seaweed else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "未配置 SEAWEEDFS_S3_URL" })),
+        )
+            .into_response();
+    };
+    let mut run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let Some(art) = run.artifact_json.as_mut() else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "任务无图片产物" }))).into_response();
+    };
+
+    let matched_fail = art
+        .get("failures")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().find(|f| f.get("index").and_then(|x| x.as_u64()) == Some(body.index as u64)))
+        .cloned();
+
+    let kind = art
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&run.workflow_kind)
+        .to_string();
+    let default_size = if kind == "xhs_card" { "864x1152" } else { "1024x576" };
+    let size = art
+        .get("size")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_size)
+        .to_string();
+    let note_title = art
+        .get("title")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&run.objective)
+        .to_string();
+
+    let caption = body
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            matched_fail
+                .as_ref()
+                .and_then(|f| f.get("caption"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| {
+            if body.index == 1 && kind == "xhs_card" {
+                note_title.clone()
+            } else {
+                format!("第 {} 张", body.index)
+            }
+        });
+
+    let prompt = body
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            matched_fail
+                .as_ref()
+                .and_then(|f| f.get("prompt"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| {
+            if kind == "xhs_card" {
+                format!(
+                    "竖版 3:4 极简高级小红书封面摄影，主题「{}」，柔和自然光，构图干净留白，真实质感，无任何文字、无水印",
+                    note_title
+                )
+            } else {
+                format!("{}，构图干净，高级质感，无文字，无水印", run.objective)
+            }
+        });
+
+    let img = match st
+        .router
+        .generate(ImageGenRequest {
+            prompt: prompt.clone(),
+            size: size.clone(),
+            style_hint: None,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("补画第 {} 张失败：{e}", body.index) }))).into_response(),
+    };
+
+    let ct = detect_image_ct(&img.bytes);
+    let new_image_id = Uuid::now_v7();
+    let key = format!("{}/studio/{run_id}/{new_image_id}", run.tenant_id);
+    let s3_uri = match seaweed.put_raw_object(&key, ct, &img.bytes).await {
+        Ok(u) => u,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let new_slot = serde_json::json!({
+        "image_id": new_image_id,
+        "index": body.index,
+        "caption": caption,
+        "prompt": prompt,
+        "size": size,
+        "content_type": ct,
+        "bytes": img.bytes.len(),
+        "s3_uri": s3_uri,
+        "preview_url": format!("/api/v1/runs/{run_id}/studio-images/{new_image_id}"),
+        "provider_id": img.provider_id,
+        "model": img.model,
+        "latency_ms": img.latency_ms,
+    });
+
+    if let Some(obj) = art.as_object_mut() {
+        let mut imgs = obj
+            .get("images")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        imgs.retain(|im| im.get("index").and_then(|x| x.as_u64()) != Some(body.index as u64));
+        imgs.push(new_slot);
+        imgs.sort_by_key(|im| im.get("index").and_then(|x| x.as_u64()).unwrap_or(999));
+        let total_ok = imgs.len();
+        obj.insert("images".into(), serde_json::Value::Array(imgs));
+
+        let mut fails = obj
+            .get("failures")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        fails.retain(|f| f.get("index").and_then(|x| x.as_u64()) != Some(body.index as u64));
+        let rem_fail = fails.len();
+        obj.insert("failures".into(), serde_json::Value::Array(fails));
+
+        if rem_fail == 0 {
+            run.error = None;
+        } else {
+            run.error = Some(format!("部分成功：{total_ok}/{} 页完成", total_ok + rem_fail));
+        }
+    }
+
+    run.status = "completed".into();
+    run.usage.tool_calls_used += 1;
+    run.usage.cost_usd += img.estimated_cost_usd;
+    run.updated_at = Utc::now();
+    if let Err(e) = st.pg.upsert_run(&run).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
+
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            "editor_user",
+            "studio_slot_filled",
+            run.id,
+            serde_json::json!({ "slot_index": body.index, "new_image_id": new_image_id, "bytes": img.bytes.len() }),
+        )
+        .await;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "run_id": run.id,
+            "slot_index": body.index,
             "new_image_id": new_image_id,
             "preview_url": format!("/api/v1/runs/{run_id}/studio-images/{new_image_id}")
         })),

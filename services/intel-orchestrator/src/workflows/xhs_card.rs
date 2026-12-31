@@ -222,7 +222,12 @@ pub(crate) async fn execute_xhs_card(
         let img = match gen_res {
             Ok(r) => r,
             Err(e) => {
-                failures.push(serde_json::json!({ "index": idx + 1, "error": format!("第 {} 页失败：{e}", idx + 1) }));
+                failures.push(serde_json::json!({
+                    "index": idx + 1,
+                    "caption": caption,
+                    "prompt": prompt,
+                    "error": format!("第 {} 页失败：{e}", idx + 1)
+                }));
                 continue;
             }
         };

@@ -241,7 +241,11 @@ pub(crate) async fn execute_image_batch(
             Err(e) => {
                 let err_msg = format!("第 {} 张生图失败：{e}", idx + 1);
                 tracing::warn!(run_id = %run.id, error = %err_msg, "image slot failed; preserving completed images");
-                failures.push(serde_json::json!({ "index": idx + 1, "error": err_msg }));
+                failures.push(serde_json::json!({
+                    "index": idx + 1,
+                    "prompt": p,
+                    "error": err_msg
+                }));
                 continue;
             }
         };

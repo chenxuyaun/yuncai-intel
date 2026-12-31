@@ -320,6 +320,7 @@ interface Props {
   onRegenCover: (prompt?: string) => void;
   onRegenIllustration: (imageId: string, prompt?: string) => void;
   onRegenStudioImage: (imageId: string, prompt?: string) => void;
+  onFillStudioSlot: (index: number, caption?: string, prompt?: string) => void;
   onApproveDraft: () => Promise<boolean>;
   onCancel: (runId: string) => void;
   onRetry: (runId: string) => void;
@@ -347,6 +348,7 @@ export function ChatWorkbench({
   onRegenCover,
   onRegenIllustration,
   onRegenStudioImage,
+  onFillStudioSlot,
   onApproveDraft,
   onCancel,
   onRetry,
@@ -428,10 +430,30 @@ export function ChatWorkbench({
           bytes: number;
           preview_url: string;
         }[];
+        failures?: {
+          index: number;
+          caption?: string;
+          prompt?: string;
+          error: string;
+        }[];
       }
     | null
     | undefined;
   const studioImages = Array.isArray(artJson?.images) ? artJson!.images! : [];
+  const studioFailures = Array.isArray(artJson?.failures) ? artJson!.failures! : [];
+  const hasPartialFailures = !busyNow && (kind === 'xhs_card' || kind === 'image_batch') && studioFailures.length > 0;
+  const totalExpectedSlots = studioImages.length + studioFailures.length;
+  const studioSlots = useMemo(() => {
+    const items: (
+      | { kind: 'ok'; index: number; img: (typeof studioImages)[number] }
+      | { kind: 'fail'; index: number; fail: (typeof studioFailures)[number] }
+    )[] = [
+      ...studioImages.map((img) => ({ kind: 'ok' as const, index: img.index, img })),
+      ...studioFailures.map((fail) => ({ kind: 'fail' as const, index: fail.index, fail })),
+    ];
+    items.sort((a, b) => a.index - b.index);
+    return items;
+  }, [studioImages, studioFailures]);
 
   const compiledArticle = useMemo(
     () => (run?.article ? compileWeChatRichHtml(run.article.markdown) : null),
@@ -779,9 +801,15 @@ export function ChatWorkbench({
             <div className="cw-preview-card">
               <div className="cw-preview-head">
                 <div className="cw-head-status">
-                  <span className={`cw-status ${failed ? 'err' : busyNow ? 'busy' : 'ok'}`}>
+                  <span
+                    className={`cw-status ${
+                      failed ? 'err' : busyNow ? 'busy' : hasPartialFailures ? 'warn' : 'ok'
+                    }`}
+                  >
                     {busyNow && <Loader2 size={12} className="cw-spin" />}
-                    {STATUS_ZH[run.status] ?? run.status}
+                    {hasPartialFailures
+                      ? `部分完成（${studioImages.length}/${totalExpectedSlots} 张）`
+                      : (STATUS_ZH[run.status] ?? run.status)}
                   </span>
                   {busyNow && (
                     <button
@@ -1106,9 +1134,55 @@ export function ChatWorkbench({
                         )}
                       </div>
                     )}
-                    {studioImages.length > 0 && (
+                    {hasPartialFailures && (
+                      <div className="cw-partial-banner">
+                        <AlertTriangle size={15} color="#B45309" />
+                        <span>
+                          已保留成功生成的 {studioImages.length} 张图片；有 {studioFailures.length}{' '}
+                          张因生图接口超时没画出来，可以直接在下方点「补画这张」，不用重跑整套。
+                        </span>
+                      </div>
+                    )}
+                    {studioSlots.length > 0 && (
                       <div className={`cw-img-grid ${kind === 'xhs_card' ? 'portrait' : ''}`}>
-                        {studioImages.map((img) => {
+                        {studioSlots.map((slot) => {
+                          if (slot.kind === 'fail') {
+                            const f = slot.fail;
+                            const isFilling = regenBusyKey === `fill-${f.index}`;
+                            const timedOut = /timed out|timeout/i.test(f.error);
+                            return (
+                              <div key={`fail-${f.index}`} className="cw-img-card cw-img-missing">
+                                <div className="cw-img-missing-body">
+                                  <AlertTriangle size={22} color="#D97706" />
+                                  <strong>
+                                    {f.index === 1 && kind === 'xhs_card'
+                                      ? '第 1 张（封面）未生成'
+                                      : `第 ${f.index} 张未生成`}
+                                  </strong>
+                                  <p>
+                                    {timedOut
+                                      ? '刚才生图接口超时了，其余图片已完好保留。'
+                                      : '刚才这张出图遇到波动，其余图片已完好保留。'}
+                                  </p>
+                                  <button
+                                    type="button"
+                                    className="btn-blue cw-press"
+                                    style={{ height: 32, padding: '0 14px' }}
+                                    disabled={Boolean(regenBusyKey)}
+                                    onClick={() => onFillStudioSlot(f.index, f.caption, f.prompt)}
+                                  >
+                                    {isFilling ? (
+                                      <Loader2 size={13} className="cw-spin" />
+                                    ) : (
+                                      <RefreshCw size={13} />
+                                    )}
+                                    {isFilling ? '正在补画…' : '补画这张'}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          }
+                          const img = slot.img;
                           const src = withQueryToken(img.preview_url);
                           const isRegen = regenBusyKey === `studio-${img.image_id}`;
                           return (
