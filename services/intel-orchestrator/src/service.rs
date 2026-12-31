@@ -1,4 +1,4 @@
-use crate::pipeline::{draft_and_audit, record_checkpoint, OrchestratorHandle};
+use crate::pipeline::{draft_and_audit, record_checkpoint, OrchestratorHandle, CANCELLED_ERR};
 use crate::workflows::{WorkflowContext, WorkflowRegistry};
 use chrono::Utc;
 use contracts_proto::intel::v1::{
@@ -14,13 +14,16 @@ use infra_seaweedfs::SeaweedFsStore;
 use infra_wechat::WeChatDraftPublisher;
 use ports::{KnowledgeStorePort, PublisherPort};
 use shared_kernel::{ApprovalAuthority, BudgetPolicy, BudgetUsage};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch, RwLock};
 use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
+
+pub(crate) type CancelRegistry = Arc<RwLock<HashMap<Uuid, watch::Sender<bool>>>>;
 
 pub(crate) struct OrchestratorSvc {
     pub(crate) pg: Arc<PostgresStore>,
@@ -32,10 +35,62 @@ pub(crate) struct OrchestratorSvc {
     pub(crate) ingestor_url: String,
     pub(crate) tx: broadcast::Sender<AgUiEventFrame>,
     pub(crate) seq: AtomicU64,
+    pub(crate) active_cancels: CancelRegistry,
+}
+
+async fn finalize_cancelled_run(h: &OrchestratorHandle, run: &mut WorkflowRun) {
+    let img_count = run
+        .artifact_json
+        .as_ref()
+        .and_then(|v| v.get("images"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if run.article.is_some() {
+        run.status = "awaiting_human_approval".into();
+        run.error = None;
+    } else {
+        run.status = "interrupted".into();
+        run.error = Some(if img_count > 0 {
+            format!("已按你的要求停止（已保留已生成的 {img_count} 张图片）")
+        } else if run.evidence_bundle.is_some() {
+            "已按你的要求停止（已保留收集到的参考资料，点「再试一次」可直接续写）".into()
+        } else {
+            "已按你的要求停止（可以随时点「再试一次」或换个要求重来）".into()
+        });
+    }
+    run.updated_at = Utc::now();
+    let _ = h.pg.upsert_run(run).await;
+    let _ = h
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            "user",
+            "run_cancelled_by_user",
+            run.id,
+            serde_json::json!({
+                "final_status": run.status,
+                "preserved_article": run.article.is_some(),
+                "preserved_evidence": run.evidence_bundle.is_some(),
+                "preserved_images": img_count,
+            }),
+        )
+        .await;
+    let _ = h
+        .emit_frame(
+            run.id,
+            "STATE_DELTA",
+            "cancel",
+            "已按你的要求停止任务",
+            serde_json::json!({ "status": run.status, "cancelled": true }),
+        )
+        .await;
 }
 
 impl OrchestratorSvc {
-    fn new_handle(&self) -> Arc<OrchestratorHandle> {
+    async fn register_run_handle(&self, run_id: Uuid) -> Arc<OrchestratorHandle> {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancels.write().await.insert(run_id, cancel_tx);
         Arc::new(OrchestratorHandle {
             pg: self.pg.clone(),
             nats: self.nats.clone(),
@@ -44,6 +99,7 @@ impl OrchestratorSvc {
             ingestor_url: self.ingestor_url.clone(),
             tx: self.tx.clone(),
             seq: Arc::new(AtomicU64::new(self.seq.fetch_add(10000, Ordering::Relaxed))),
+            cancel_rx,
         })
     }
 
@@ -144,7 +200,8 @@ impl OrchestratorService for OrchestratorSvc {
         self.pg.upsert_run(&run).await.map_err(|e| Status::internal(e.to_string()))?;
 
         let policy = self.router.policy().await;
-        let handle = self.new_handle();
+        let handle = self.register_run_handle(run_id).await;
+        let active_cancels = self.active_cancels.clone();
         let query = req.query.clone();
         let max_sources = req.max_sources.clamp(1, policy.max_sources_limit.clamp(1, 20));
         let traceparent = req.traceparent.clone();
@@ -160,12 +217,17 @@ impl OrchestratorService for OrchestratorSvc {
                 traceparent: &traceparent,
             };
             if let Err(err) = registry.dispatch(ctx).await {
-                run.status = "failed".into();
-                run.error = Some(err.clone());
-                run.updated_at = Utc::now();
-                let _ = handle.pg.upsert_run(&run).await;
-                let _ = handle.emit_frame(run.id, "RUN_ERROR", "pipeline", &err, serde_json::json!({})).await;
+                if err == CANCELLED_ERR || handle.is_cancelled() {
+                    finalize_cancelled_run(&handle, &mut run).await;
+                } else {
+                    run.status = "failed".into();
+                    run.error = Some(err.clone());
+                    run.updated_at = Utc::now();
+                    let _ = handle.pg.upsert_run(&run).await;
+                    let _ = handle.emit_frame(run.id, "RUN_ERROR", "pipeline", &err, serde_json::json!({})).await;
+                }
             }
+            active_cancels.write().await.remove(&run_id);
         });
 
         Ok(Response::new(StartWorkflowResponse {
@@ -234,7 +296,8 @@ impl OrchestratorService for OrchestratorSvc {
         };
         self.pg.upsert_run(&forked).await.map_err(|e| Status::internal(e.to_string()))?;
 
-        let handle = self.new_handle();
+        let handle = self.register_run_handle(run_id).await;
+        let active_cancels = self.active_cancels.clone();
         let forked_topic_id = forked.topic_id.to_string();
         tokio::spawn(async move {
             let _ = handle.emit_frame(run_id, "RUN_STARTED", "fork", "已零成本复用冻结证据包，开始流式分叉重写…", serde_json::json!({ "source_run_id": source_id })).await;
@@ -253,12 +316,17 @@ impl OrchestratorService for OrchestratorSvc {
             )
             .await;
             if let Err(err) = draft_and_audit(&handle, &mut forked, branch_id, parent_cp, &bundle, Some(&feedback)).await {
-                forked.status = "failed".into();
-                forked.error = Some(err.clone());
-                forked.updated_at = Utc::now();
-                let _ = handle.pg.upsert_run(&forked).await;
-                let _ = handle.emit_frame(run_id, "RUN_ERROR", "draft", &err, serde_json::json!({})).await;
+                if err == CANCELLED_ERR || handle.is_cancelled() {
+                    finalize_cancelled_run(&handle, &mut forked).await;
+                } else {
+                    forked.status = "failed".into();
+                    forked.error = Some(err.clone());
+                    forked.updated_at = Utc::now();
+                    let _ = handle.pg.upsert_run(&forked).await;
+                    let _ = handle.emit_frame(run_id, "RUN_ERROR", "draft", &err, serde_json::json!({})).await;
+                }
             }
+            active_cancels.write().await.remove(&run_id);
         });
 
         Ok(Response::new(StartWorkflowResponse {

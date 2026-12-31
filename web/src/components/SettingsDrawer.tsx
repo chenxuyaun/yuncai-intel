@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { PolicyPanel } from './PolicyPanel';
-import { CheckCircle2, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, KeyRound, LayoutGrid, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Trash2, X, XCircle } from 'lucide-react';
 
 type WireProtocol = 'openai-compatible' | 'anthropic' | 'gemini' | 'local-workflow';
 type ModelPurpose = 'chat' | 'image' | 'video' | 'embedding';
@@ -126,18 +126,21 @@ const CATALOG: Omit<ProviderEntry, 'id' | 'has_key' | 'key_hint' | 'is_default' 
 interface Props {
   onClose: () => void;
   onUpdated: () => void;
+  onOpenSystemView?: () => void;
 }
 
-export function SettingsDrawer({ onClose, onUpdated }: Props) {
+export function SettingsDrawer({ onClose, onUpdated, onOpenSystemView }: Props) {
   const [providers, setProviders] = useState<ProviderEntry[]>([]);
   const [roleBindings, setRoleBindings] = useState<Record<string, RoleTarget[]>>({});
   const [configVersion, setConfigVersion] = useState<number>(0);
+  const [devMode, setDevMode] = useState(false);
+  const [quickKeys, setQuickKeys] = useState<Record<string, string>>({});
   const [rolesOpen, setRolesOpen] = useState(false);
   const [savingRoles, setSavingRoles] = useState(false);
   const [wechat, setWechat] = useState<WeChatView | null>(null);
   const [drawerTab, setDrawerTab] = useState<'models' | 'policy'>('models');
-  const [expandedId, setExpandedId] = useState<string | null>('prov-muse2api');
-  const [showAdvanced, setShowAdvanced] = useState(true);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [addingMode, setAddingMode] = useState<'closed' | 'catalog' | 'custom'>('closed');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -510,57 +513,352 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
     }
   };
 
+  const primaryChatProvider = useMemo(
+    () =>
+      providers.find((p) => p.is_default) ??
+      providers.find((p) => p.models.some((m) => m.purpose === 'chat')) ??
+      null,
+    [providers]
+  );
+
+  const primaryImageProvider = useMemo(
+    () =>
+      providers.find((p) => p.is_default_image) ??
+      providers.find((p) => p.models.some((m) => m.purpose === 'image') && p.protocol !== 'local-workflow') ??
+      null,
+    [providers]
+  );
+
+  const handleQuickSaveKey = async (p: ProviderEntry) => {
+    const val = (quickKeys[p.id] ?? '').trim();
+    if (!val) return;
+    await saveProvider(p, { apiKey: val });
+    setQuickKeys((prev) => ({ ...prev, [p.id]: '' }));
+  };
+
   return (
     <div className="modal-backdrop right" onClick={onClose}>
-      <aside className="asst-drawer mc-drawer" onClick={(e) => e.stopPropagation()} aria-label="模型中心与凭据设置">
+      <aside className="asst-drawer mc-drawer" onClick={(e) => e.stopPropagation()} aria-label="偏好与连接设置">
         <div className="diff-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
             <KeyRound size={18} color="#2563EB" />
             <div>
-              <h2>模型中心 &amp; 凭据设置</h2>
-              <span>只写密钥 · 服务端直连探测（无 CORS 限制）</span>
+              <h2>{devMode ? '模型中心 & 高级设置' : '设置'}</h2>
+              <span>
+                {devMode
+                  ? '多供应商路由 · 提示词策略 · 系统视图'
+                  : '配好主力写作模型即可开始，生图与微信直推均为可选项'}
+              </span>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 6 }}>
-            <button
-              type="button"
-              className="btn-blue"
-              style={{ height: 30, padding: '0 10px', fontSize: 12 }}
-              onClick={() => {
-                setExpandedId(null);
-                setAddingMode((m) => (m === 'closed' ? 'catalog' : 'closed'));
-              }}
-            >
-              <Plus size={14} /> {addingMode === 'closed' ? '添加供应商' : '收起'}
-            </button>
+            {devMode && (
+              <button
+                type="button"
+                className="btn-blue"
+                style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+                onClick={() => {
+                  setExpandedId(null);
+                  setAddingMode((m) => (m === 'closed' ? 'catalog' : 'closed'));
+                }}
+              >
+                <Plus size={14} /> {addingMode === 'closed' ? '添加供应商' : '收起'}
+              </button>
+            )}
             <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭设置">
               <X size={18} />
             </button>
           </div>
         </div>
 
-        <div className="insp-invariant-box" style={{ fontSize: 11.5 }}>
-          <ShieldCheck size={15} />
-          <span>
-            目录存 <code>.secrets/providers.json</code>（v{configVersion} · NATS 热同步），密钥仅写 <code>.env</code>（均被 <code>.gitignore</code> 排除），永不回传明文 Key。
-          </span>
+        {!devMode ? (
+          <div className="mc-scroll">
+            {/* Calm 3-card everyday setup */}
+            <div className="mc-row">
+              <div className="mc-row-head">
+                <div className="mc-row-info">
+                  <div className="mc-title-line">
+                    <span className={`rf-status-dot status-${primaryChatProvider?.has_key ? 'done' : 'idle'}`} />
+                    <strong>1. 写作大模型（必填）</strong>
+                    <span className={primaryChatProvider?.has_key ? 'rf-status-pill status-done' : 'insp-pill-gray'}>
+                      {primaryChatProvider?.has_key ? '已就绪' : '待填写'}
+                    </span>
+                  </div>
+                  <div className="mc-sub-line">
+                    <span>
+                      {primaryChatProvider
+                        ? `当前通道：${primaryChatProvider.display_name}${primaryChatProvider.key_hint ? `（${primaryChatProvider.key_hint}）` : ''}`
+                        : '尚未添加写作模型通道'}
+                    </span>
+                  </div>
+                </div>
+                {primaryChatProvider && (
+                  <div className="mc-row-actions">
+                    <button
+                      type="button"
+                      className="tool-btn mc-sm cw-press"
+                      disabled={testingId === primaryChatProvider.id}
+                      onClick={() => void handleProbe(primaryChatProvider)}
+                    >
+                      {testingId === primaryChatProvider.id ? '检测中…' : '测试连通'}
+                    </button>
+                  </div>
+                )}
+              </div>
+              {primaryChatProvider && notes[primaryChatProvider.id] && (
+                <div
+                  className={`insp-invariant-box ${notes[primaryChatProvider.id].ok ? 'ok' : ''}`}
+                  style={{ padding: '6px 9px', fontSize: 11.5 }}
+                >
+                  {notes[primaryChatProvider.id].ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                  <span>{notes[primaryChatProvider.id].text}</span>
+                </div>
+              )}
+              {primaryChatProvider && (
+                <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                  <input
+                    className="insp-input"
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={
+                      primaryChatProvider.has_key
+                        ? `已保存 ${primaryChatProvider.key_hint}，如需更换可重新粘贴`
+                        : '粘贴 API Key（如 sk-...，只存本机不上传）'
+                    }
+                    value={quickKeys[primaryChatProvider.id] ?? ''}
+                    onChange={(e) =>
+                      setQuickKeys((prev) => ({ ...prev, [primaryChatProvider.id]: e.target.value }))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="btn-blue mc-sm cw-press"
+                    disabled={savingId === primaryChatProvider.id || !(quickKeys[primaryChatProvider.id] ?? '').trim()}
+                    onClick={() => void handleQuickSaveKey(primaryChatProvider)}
+                  >
+                    保存
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="mc-row">
+              <div className="mc-row-head">
+                <div className="mc-row-info">
+                  <div className="mc-title-line">
+                    <span className={`rf-status-dot status-${primaryImageProvider?.has_key ? 'done' : 'idle'}`} />
+                    <strong>2. 自动配图服务（可选）</strong>
+                    <span className={primaryImageProvider?.has_key ? 'rf-status-pill status-done' : 'insp-pill-gray'}>
+                      {primaryImageProvider?.has_key ? '已就绪' : '可先跳过'}
+                    </span>
+                  </div>
+                  <div className="mc-sub-line">
+                    <span>
+                      {primaryImageProvider
+                        ? `当前通道：${primaryImageProvider.display_name}（不配也能正常写文章）`
+                        : '不配也能正常写文章，需要自动生成封面或小红书套图时再配'}
+                    </span>
+                  </div>
+                </div>
+                {primaryImageProvider && (
+                  <div className="mc-row-actions">
+                    <button
+                      type="button"
+                      className="tool-btn mc-sm cw-press"
+                      disabled={testingId === primaryImageProvider.id}
+                      onClick={() => void handleProbe(primaryImageProvider)}
+                    >
+                      {testingId === primaryImageProvider.id ? '检测中…' : '测试连通'}
+                    </button>
+                  </div>
+                )}
+              </div>
+              {primaryImageProvider && notes[primaryImageProvider.id] && (
+                <div
+                  className={`insp-invariant-box ${notes[primaryImageProvider.id].ok ? 'ok' : ''}`}
+                  style={{ padding: '6px 9px', fontSize: 11.5 }}
+                >
+                  {notes[primaryImageProvider.id].ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                  <span>{notes[primaryImageProvider.id].text}</span>
+                </div>
+              )}
+              {primaryImageProvider && (
+                <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                  <input
+                    className="insp-input"
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={
+                      primaryImageProvider.has_key
+                        ? `已保存 ${primaryImageProvider.key_hint}，如需更换可重新粘贴`
+                        : '粘贴生图接口 API Key（可选）'
+                    }
+                    value={quickKeys[primaryImageProvider.id] ?? ''}
+                    onChange={(e) =>
+                      setQuickKeys((prev) => ({ ...prev, [primaryImageProvider.id]: e.target.value }))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="btn-blue mc-sm cw-press"
+                    disabled={savingId === primaryImageProvider.id || !(quickKeys[primaryImageProvider.id] ?? '').trim()}
+                    onClick={() => void handleQuickSaveKey(primaryImageProvider)}
+                  >
+                    保存
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className={`mc-row ${wxOpen ? 'open' : ''}`}>
+              <div className="mc-row-head">
+                <div className="mc-row-info">
+                  <div className="mc-title-line">
+                    <span className={`rf-status-dot status-${wechat?.configured ? 'done' : 'idle'}`} />
+                    <strong>3. 公众号草稿箱直推（可选）</strong>
+                    <span className="rf-status-pill status-done">绝不自动群发</span>
+                  </div>
+                  <div className="mc-sub-line">
+                    <span>
+                      不配也能直接点「复制公众号排版」粘贴发文
+                      {wechat?.extra_id_hint ? ` · 已配 AppID ${wechat.extra_id_hint}` : ''}
+                    </span>
+                  </div>
+                </div>
+                <div className="mc-row-actions">
+                  {wechat?.configured && (
+                    <button
+                      type="button"
+                      className="tool-btn mc-sm cw-press"
+                      disabled={testingId === 'wechat'}
+                      onClick={() => void handleTestWechat()}
+                    >
+                      {testingId === 'wechat' ? '检测中…' : '测试连通'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={wxOpen ? 'btn-blue mc-sm cw-press' : 'tool-btn mc-sm cw-press'}
+                    onClick={() => setWxOpen((v) => !v)}
+                  >
+                    {wxOpen ? '收起' : '配置'}
+                  </button>
+                </div>
+              </div>
+              {notes.wechat && (
+                <div
+                  className={`insp-invariant-box ${notes.wechat.ok ? 'ok' : ''}`}
+                  style={{ padding: '6px 9px', fontSize: 11.5 }}
+                >
+                  {notes.wechat.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                  <span>{notes.wechat.text}</span>
+                </div>
+              )}
+              {wxOpen && (
+                <div className="mc-editor">
+                  <div className="mc-grid-2">
+                    <label className="mc-field">
+                      <span>公众号 AppID</span>
+                      <input
+                        className="insp-input"
+                        placeholder={wechat?.extra_id_hint ? `已存 ${wechat.extra_id_hint}` : 'wx...'}
+                        value={wxId}
+                        onChange={(e) => setWxId(e.target.value)}
+                      />
+                    </label>
+                    <label className="mc-field">
+                      <span>AppSecret（只写不回显）</span>
+                      <input
+                        className="insp-input"
+                        type="password"
+                        autoComplete="new-password"
+                        placeholder={wechat?.key_hint ? `已存 ${wechat.key_hint}` : '粘贴 Secret'}
+                        value={wxSec}
+                        onChange={(e) => setWxSec(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="insp-row-between" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-blue cw-press"
+                      disabled={savingId === 'wechat'}
+                      onClick={() => void handleSaveWechat()}
+                    >
+                      保存微信配置
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="mc-row" style={{ background: '#FAF9F6' }}>
+              <div className="mc-row-head">
+                <div className="mc-row-info">
+                  <div className="mc-title-line">
+                    <SlidersHorizontal size={14} color="#475569" />
+                    <strong>高级与开发者选项</strong>
+                  </div>
+                  <div className="mc-sub-line">
+                    <span>多厂商接入、角色路由、提示词策略、单价设置与内部系统运行图</span>
+                  </div>
+                </div>
+                <div className="mc-row-actions">
+                  <button
+                    type="button"
+                    className="tool-btn mc-sm cw-press"
+                    onClick={() => setDevMode(true)}
+                  >
+                    <ChevronRight size={13} /> 展开高级设置
+                  </button>
+                </div>
+              </div>
+              {onOpenSystemView && (
+                <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid rgba(17,19,24,0.06)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: 12, color: '#64748B' }}>需要排查服务状态、链路或边界？</span>
+                  <button type="button" className="tool-btn mc-sm cw-press" onClick={onOpenSystemView}>
+                    <LayoutGrid size={13} /> 打开系统视图
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+        <div className="insp-invariant-box" style={{ fontSize: 11.5, justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+            <ShieldCheck size={15} />
+            <span>
+              目录存 <code>.secrets/providers.json</code>（v{configVersion} · NATS 热同步），密钥仅写 <code>.env</code>，永不回传明文 Key。
+            </span>
+          </div>
+          <button type="button" className="tool-btn mc-sm" onClick={() => setDevMode(false)}>
+            <ChevronDown size={12} /> 返回简洁设置
+          </button>
         </div>
 
-        <div style={{ display: 'flex', gap: 6 }}>
-          <button
-            type="button"
-            className={`tool-btn ${drawerTab === 'models' ? 'active' : ''}`}
-            onClick={() => setDrawerTab('models')}
-          >
-            模型与凭据
-          </button>
-          <button
-            type="button"
-            className={`tool-btn ${drawerTab === 'policy' ? 'active' : ''}`}
-            onClick={() => setDrawerTab('policy')}
-          >
-            策略与提示词
-          </button>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className={`tool-btn ${drawerTab === 'models' ? 'active' : ''}`}
+              onClick={() => setDrawerTab('models')}
+            >
+              模型与凭据
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${drawerTab === 'policy' ? 'active' : ''}`}
+              onClick={() => setDrawerTab('policy')}
+            >
+              策略与提示词
+            </button>
+          </div>
+          {onOpenSystemView && (
+            <button type="button" className="tool-btn mc-sm" onClick={onOpenSystemView}>
+              <LayoutGrid size={13} /> 系统视图
+            </button>
+          )}
         </div>
 
         <div className="mc-scroll">
@@ -1015,6 +1313,8 @@ export function SettingsDrawer({ onClose, onUpdated }: Props) {
             </>
           )}
         </div>
+          </>
+        )}
       </aside>
     </div>
   );

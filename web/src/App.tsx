@@ -200,6 +200,7 @@ export default function App() {
   const [chatSearch, setChatSearch] = useState(false);
   const [chatExecTools, setChatExecTools] = useState(true);
   const [chatBusy, setChatBusy] = useState(false);
+  const [wechatPushError, setWechatPushError] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authTokenInput, setAuthTokenInput] = useState(() => getGatewayToken());
 
@@ -871,10 +872,32 @@ export default function App() {
     }
   };
 
-  const handleApprove = async (approved: boolean) => {
-    if (!activeRunId || busy) return;
+  const handleCancelRun = async (runId?: string) => {
+    const targetId = runId || activeRunId;
+    if (!targetId || busy) return;
     setBusy(true);
     setError(null);
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(targetId)}/cancel`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setNotice(data.message || '已停止当前任务');
+      await fetchTrace(targetId);
+      await fetchOverview();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '停止任务失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApprove = async (approved: boolean): Promise<boolean> => {
+    if (!activeRunId || busy) return false;
+    setBusy(true);
+    setError(null);
+    setWechatPushError(null);
     try {
       const res = await fetch(`/api/v1/runs/${encodeURIComponent(activeRunId)}/approval`, {
         method: 'POST',
@@ -887,11 +910,18 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      setNotice(approved ? `已写入微信草稿箱：${data.draft_id}` : `已驳回并写入审计链：${data.audit_entry_hash?.slice(0, 12)}…`);
+      setNotice(approved ? `已存入微信草稿箱：${data.draft_id}` : `已退回并记录：${data.audit_entry_hash?.slice(0, 12)}…`);
       await fetchTrace(activeRunId);
       await fetchOverview();
+      return true;
     } catch (e) {
-      setError(e instanceof Error ? e.message : '审批失败');
+      const msg = e instanceof Error ? e.message : '审批失败';
+      if (approved && viewMode === 'chat') {
+        setWechatPushError(msg);
+      } else {
+        setError(msg);
+      }
+      return false;
     } finally {
       setBusy(false);
     }
@@ -995,6 +1025,10 @@ export default function App() {
       {settingsOpen && (
         <SettingsDrawer
           onClose={() => setSettingsOpen(false)}
+          onOpenSystemView={() => {
+            setSettingsOpen(false);
+            setViewMode('system');
+          }}
           onUpdated={() => {
             void fetchOverview();
             if (activeRunId) void fetchTrace(activeRunId);
@@ -1060,21 +1094,25 @@ export default function App() {
           }))}
           chatBusy={chatBusy}
           actionBusy={busy}
+          wechatPushError={wechatPushError}
+          onClearWechatError={() => setWechatPushError(null)}
           onSelectRun={(id) => {
             clearedForNewChatRef.current = false;
+            setWechatPushError(null);
             setActiveRunId(id);
           }}
           onNewChat={() => {
             clearedForNewChatRef.current = true;
+            setWechatPushError(null);
             setChatMsgs([]);
             setActiveRunId(null);
             setTrace(null);
           }}
           onSend={(text) => void handleChat(text)}
-          onApproveDraft={() => void handleApprove(true)}
+          onApproveDraft={() => handleApprove(true)}
+          onCancel={(rid) => void handleCancelRun(rid)}
           onRetry={(rid) => void handleRetryRun(rid)}
           onOpenSettings={() => setSettingsOpen(true)}
-          onOpenSystemView={() => setViewMode('system')}
           onNotice={setNotice}
         />
         {sharedOverlays}
@@ -1506,6 +1544,10 @@ export default function App() {
       {settingsOpen && (
         <SettingsDrawer
           onClose={() => setSettingsOpen(false)}
+          onOpenSystemView={() => {
+            setSettingsOpen(false);
+            setViewMode('system');
+          }}
           onUpdated={() => {
             void fetchOverview();
             if (activeRunId) void fetchTrace(activeRunId);

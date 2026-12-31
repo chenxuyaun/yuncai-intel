@@ -15,6 +15,8 @@ pub const STREAM_AGUI: &str = "STREAM_AGUI";
 pub const STREAM_DLQ: &str = "STREAM_DLQ";
 /// Core NATS pub/sub subject (ephemeral, no secret payloads) for live model config reload.
 pub const SUBJECT_MODELS_CONFIG_UPDATED: &str = "intel.config.models.updated.v1";
+/// Core NATS control subject for cooperative run cancellation from gateway -> orchestrator.
+pub const SUBJECT_RUN_CANCEL: &str = "intel.control.run.cancel.v1";
 
 /// Real NATS JetStream bus with durable streams, `Nats-Msg-Id` deduplication,
 /// Pull consumers, explicit DLQ routing after `MaxDeliver = 5`, and core pub/sub helpers.

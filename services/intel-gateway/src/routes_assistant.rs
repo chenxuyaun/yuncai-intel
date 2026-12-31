@@ -45,6 +45,7 @@ const REACT_SYSTEM_PREFIX: &str = r#"你是「云说情报」的智能体调度�
 - intel_generate_cover: { "run_id": "可选", "prompt": "可选", "size": "1280x544" }
 - intel_generate_illustration: { "run_id": "可选", "prompt": "可选", "alt": "配图", "insert_after_section": 0 } （0=第1个##小节，1=第2个##小节，不传=末尾）
 - intel_retry_run: { "run_id": "可选" }
+- intel_cancel_run: { "run_id": "可选" } （立即停止正在运行的任务，保留已完成阶段）
 - intel_reject_draft: { "run_id": "可选", "comment": "驳回原因" }
 - intel_get_policy: {}
 - intel_update_policy: { "patch": { "字段名": 值 } }

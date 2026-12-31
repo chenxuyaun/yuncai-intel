@@ -1,4 +1,4 @@
-use crate::pipeline::{record_checkpoint, OrchestratorHandle};
+use crate::pipeline::{record_checkpoint, OrchestratorHandle, CANCELLED_ERR};
 use chrono::Utc;
 use domain_core::{ImageBatchInput, WorkflowRun, WORKFLOW_KIND_IMAGE_BATCH};
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
@@ -192,20 +192,21 @@ pub(crate) async fn execute_image_batch(
     let mut total_gen_cost = 0.0f64;
 
     for (idx, p) in prompts.iter().enumerate() {
+        h.check_cancelled()?;
         if let Err(e) = run.usage.enforce(&run.budget) {
             failures.push(serde_json::json!({ "index": idx + 1, "error": e.to_string() }));
             break;
         }
         run.usage.tool_calls_used += 1;
-        let gen_res = match h
-            .router
-            .generate(ImageGenRequest {
+        let gen_res = tokio::select! {
+            _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+            res = h.router.generate(ImageGenRequest {
                 prompt: p.clone(),
                 size: input.size.clone(),
                 style_hint: input.style_hint.clone(),
-            })
-            .await
-        {
+            }) => res,
+        };
+        let gen_res = match gen_res {
             Ok(r) => Ok(r),
             Err(e) => {
                 let msg = e.to_string();
@@ -217,14 +218,18 @@ pub(crate) async fn execute_image_batch(
                     || msg.contains("504");
                 if transient {
                     tracing::warn!(run_id = %run.id, index = idx + 1, error = %msg, "retrying image generation once after transient failure");
-                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                    h.router
-                        .generate(ImageGenRequest {
+                    tokio::select! {
+                        _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {}
+                    }
+                    tokio::select! {
+                        _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+                        res = h.router.generate(ImageGenRequest {
                             prompt: p.clone(),
                             size: input.size.clone(),
                             style_hint: input.style_hint.clone(),
-                        })
-                        .await
+                        }) => res,
+                    }
                 } else {
                     Err(e)
                 }

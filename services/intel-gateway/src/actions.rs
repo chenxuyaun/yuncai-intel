@@ -127,6 +127,16 @@ pub fn safe_tool_catalog_json() -> serde_json::Value {
                     "run_id": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "intel_cancel_run",
+            "description": "停止正在运行中的任务，并尽量保留已完成阶段（如参考资料、初稿或已生成图片）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" }
+                }
+            }
         }
     ]);
     if let Some(arr) = base.as_array_mut() {
@@ -756,6 +766,55 @@ pub async fn execute_safe_tool(
                 "summary": format!("已重试任务，新 run_id：{new_id}")
             }))
         }
+        "intel_cancel_run" => {
+            let run_id = resolve_target_run_id(args, default_run_id)?;
+            let mut run = st
+                .pg
+                .get_run(run_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("任务不存在")?;
+            if !crate::routes_runs::is_active_run_status(&run.status) {
+                return Err(format!("当前任务已结束（{}），无需停止", run.status));
+            }
+            if let Some(nats) = &st.nats {
+                let _ = nats
+                    .publish_core_json(
+                        infra_nats::SUBJECT_RUN_CANCEL,
+                        &serde_json::json!({ "run_id": run.id.to_string(), "reason": "assistant_cancel" }),
+                    )
+                    .await;
+            }
+            let preserved_article = run.article.is_some();
+            if preserved_article {
+                run.status = "awaiting_human_approval".into();
+                run.error = None;
+            } else {
+                run.status = "interrupted".into();
+                run.error = Some("已按你的要求停止（可随时点「再试一次」或换个要求重来）".into());
+            }
+            run.updated_at = Utc::now();
+            st.pg.upsert_run(&run).await.map_err(|e| e.to_string())?;
+            let _ = st
+                .pg
+                .append_audit_chain(
+                    run.tenant_id,
+                    actor,
+                    "run_cancel_requested",
+                    run.id,
+                    serde_json::json!({ "final_status": run.status, "via": "agent_tool" }),
+                )
+                .await;
+            Ok(serde_json::json!({
+                "run_id": run.id,
+                "status": run.status,
+                "summary": if preserved_article {
+                    "已停止后续步骤并保留当前初稿"
+                } else {
+                    "已停止当前运行中的任务"
+                }
+            }))
+        }
         other => match crate::actions_ext::execute_ext_tool(st, actor, other, args, default_run_id).await {
             Some(res) => res,
             None => Err(format!("未注册的 MCP 工具：{other}")),
@@ -778,5 +837,10 @@ mod tests {
         assert!(!is_forbidden_tool("intel_generate_illustration"));
         assert!(!is_forbidden_tool("intel_revise_article"));
         assert!(!is_forbidden_tool("intel_start_image_batch"));
+        assert!(!is_forbidden_tool("intel_cancel_run"));
+        assert!(crate::routes_runs::is_active_run_status("collecting"));
+        assert!(crate::routes_runs::is_active_run_status("drafting"));
+        assert!(!crate::routes_runs::is_active_run_status("completed"));
+        assert!(!crate::routes_runs::is_active_run_status("awaiting_human_approval"));
     }
 }

@@ -1,4 +1,4 @@
-use crate::pipeline::{record_checkpoint, OrchestratorHandle};
+use crate::pipeline::{record_checkpoint, OrchestratorHandle, CANCELLED_ERR};
 use chrono::Utc;
 use domain_core::{WorkflowRun, WORKFLOW_KIND_XHS_CARD};
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
@@ -187,31 +187,36 @@ pub(crate) async fn execute_xhs_card(
     let mut total_gen_cost = 0.0f64;
 
     for (idx, (caption, prompt)) in planned_cards.iter().enumerate() {
+        h.check_cancelled()?;
         if let Err(e) = run.usage.enforce(&run.budget) {
             failures.push(serde_json::json!({ "index": idx + 1, "error": e.to_string() }));
             break;
         }
         run.usage.tool_calls_used += 1;
-        let gen_res = match h
-            .router
-            .generate(ImageGenRequest {
+        let first_try = tokio::select! {
+            _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+            res = h.router.generate(ImageGenRequest {
                 prompt: prompt.clone(),
                 size: size.clone(),
                 style_hint: style_hint.clone(),
-            })
-            .await
-        {
+            }) => res,
+        };
+        let gen_res = match first_try {
             Ok(r) => Ok(r),
             Err(e) => {
                 tracing::warn!(run_id = %run.id, card = idx + 1, error = %e, "retrying xhs card once");
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                h.router
-                    .generate(ImageGenRequest {
+                tokio::select! {
+                    _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {}
+                }
+                tokio::select! {
+                    _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+                    res = h.router.generate(ImageGenRequest {
                         prompt: prompt.clone(),
                         size: size.clone(),
                         style_hint: style_hint.clone(),
-                    })
-                    .await
+                    }) => res,
+                }
             }
         };
         let img = match gen_res {

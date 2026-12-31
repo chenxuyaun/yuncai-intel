@@ -1,18 +1,26 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   Download,
+  ExternalLink,
   ImageIcon,
-  LayoutGrid,
   Loader2,
   Plus,
   RefreshCw,
   Send,
   Settings,
+  ShieldCheck,
   Sparkles,
+  Square,
+  X,
 } from 'lucide-react';
 import { withQueryToken } from '../utils/apiAuth';
+import { pickLatestAuditByAction } from '../utils/traceHelpers';
+import { compileWeChatRichHtml, copyWeChatRichText } from '../utils/wechatHtml';
+import { diagnoseWeChatError } from '../utils/wechatDiagnostics';
 import type { RunSummary, RunTraceData } from '../types';
 
 export interface SimpleChatMsg {
@@ -39,6 +47,7 @@ const TOOL_LABELS: Record<string, string> = {
   intel_generate_cover: '生成封面图',
   intel_generate_illustration: '生成正文配图',
   intel_retry_run: '重新尝试',
+  intel_cancel_run: '停止当前任务',
   intel_reject_draft: '退回重写',
   intel_get_policy: '查看偏好设置',
   intel_update_policy: '更新偏好设置',
@@ -58,10 +67,10 @@ const STATUS_ZH: Record<string, string> = {
   planning_cards: '正在策划文案与卡片…',
   generating_images: '正在生成图片…',
   awaiting_human_approval: '已准备好，等你确认',
-  draft_pushed: '已放进微信草稿箱',
+  draft_pushed: '已存进微信草稿箱',
   completed: '已完成',
   rejected: '已退回',
-  interrupted: '已中断，可重试',
+  interrupted: '已停止，可重试',
   failed: '没完成，可重试',
 };
 
@@ -72,9 +81,29 @@ const STARTERS = [
 ];
 
 function isBusyStatus(status?: string): boolean {
-  return ['planned', 'collecting', 'decomposing', 'freezing', 'drafting', 'expanding_prompt', 'planning_cards', 'generating_images'].includes(
-    status ?? ''
-  );
+  return [
+    'planned',
+    'collecting',
+    'decomposing',
+    'freezing',
+    'drafting',
+    'expanding_prompt',
+    'planning_cards',
+    'generating_images',
+  ].includes(status ?? '');
+}
+
+function renderInlineMarkdown(text: string): ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return tokens.map((tok, idx) => {
+    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+      return <strong key={idx}>{tok.slice(2, -2)}</strong>;
+    }
+    if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+      return <code key={idx}>{tok.slice(1, -1)}</code>;
+    }
+    return tok;
+  });
 }
 
 /** Lightweight, safe Markdown renderer for comfortable article reading. */
@@ -103,22 +132,22 @@ function ArticlePreview({ markdown }: { markdown: string }) {
       continue;
     }
     if (line.startsWith('### ')) {
-      blocks.push(<h3 key={i}>{line.slice(4)}</h3>);
+      blocks.push(<h3 key={i}>{renderInlineMarkdown(line.slice(4))}</h3>);
       i++;
       continue;
     }
     if (line.startsWith('## ')) {
-      blocks.push(<h2 key={i}>{line.slice(3)}</h2>);
+      blocks.push(<h2 key={i}>{renderInlineMarkdown(line.slice(3))}</h2>);
       i++;
       continue;
     }
     if (line.startsWith('# ')) {
-      blocks.push(<h1 key={i}>{line.slice(2)}</h1>);
+      blocks.push(<h1 key={i}>{renderInlineMarkdown(line.slice(2))}</h1>);
       i++;
       continue;
     }
     if (line.startsWith('> ')) {
-      blocks.push(<blockquote key={i}>{line.slice(2)}</blockquote>);
+      blocks.push(<blockquote key={i}>{renderInlineMarkdown(line.slice(2))}</blockquote>);
       i++;
       continue;
     }
@@ -141,11 +170,19 @@ function ArticlePreview({ markdown }: { markdown: string }) {
           <div key={`t-${i}`} className="cw-table-wrap">
             <table>
               <thead>
-                <tr>{rows[0].map((c, ci) => <th key={ci}>{c}</th>)}</tr>
+                <tr>
+                  {rows[0].map((c, ci) => (
+                    <th key={ci}>{renderInlineMarkdown(c)}</th>
+                  ))}
+                </tr>
               </thead>
               <tbody>
                 {rows.slice(1).map((r, ri) => (
-                  <tr key={ri}>{r.map((c, ci) => <td key={ci}>{c}</td>)}</tr>
+                  <tr key={ri}>
+                    {r.map((c, ci) => (
+                      <td key={ci}>{renderInlineMarkdown(c)}</td>
+                    ))}
+                  </tr>
                 ))}
               </tbody>
             </table>
@@ -162,16 +199,50 @@ function ArticlePreview({ markdown }: { markdown: string }) {
       }
       blocks.push(
         <ul key={`ul-${i}`}>
-          {items.map((it, idx) => <li key={idx}>{it}</li>)}
+          {items.map((it, idx) => (
+            <li key={idx}>{renderInlineMarkdown(it)}</li>
+          ))}
         </ul>
       );
       continue;
     }
-    blocks.push(<p key={i}>{line}</p>);
+    blocks.push(<p key={i}>{renderInlineMarkdown(line)}</p>);
     i++;
   }
 
   return <article className="cw-article">{blocks}</article>;
+}
+
+function getPipelineSteps(kind: string, status: string, hasArticle: boolean) {
+  if (kind === 'image_batch') {
+    const order = ['expanding_prompt', 'generating_images'];
+    const idx = Math.max(0, order.indexOf(status));
+    return [
+      { label: '构思画面描述', state: idx > 0 ? 'done' : 'active' },
+      { label: '逐张生成图片', state: idx === 1 ? 'active' : 'pending' },
+    ] as const;
+  }
+  if (kind === 'xhs_card') {
+    const order = ['planning_cards', 'generating_images'];
+    const idx = Math.max(0, order.indexOf(status));
+    return [
+      { label: '策划标题与卡片文案', state: idx > 0 ? 'done' : 'active' },
+      { label: '生成 3:4 竖版套图', state: idx === 1 ? 'active' : 'pending' },
+    ] as const;
+  }
+  const stageMap: Record<string, number> = {
+    planned: 0,
+    collecting: 0,
+    decomposing: 1,
+    freezing: 2,
+    drafting: hasArticle ? 4 : 3,
+  };
+  const cur = stageMap[status] ?? 0;
+  const labels = ['搜索公开资料', '核对可靠信源', '锁定参考依据', '撰写与自检润色', '自动配图收尾'];
+  return labels.map((label, i) => ({
+    label,
+    state: i < cur ? 'done' : i === cur ? 'active' : 'pending',
+  }));
 }
 
 interface Props {
@@ -181,13 +252,15 @@ interface Props {
   chatMsgs: SimpleChatMsg[];
   chatBusy: boolean;
   actionBusy: boolean;
+  wechatPushError: string | null;
+  onClearWechatError: () => void;
   onSelectRun: (id: string) => void;
   onNewChat: () => void;
   onSend: (text: string) => void;
-  onApproveDraft: () => void;
+  onApproveDraft: () => Promise<boolean>;
+  onCancel: (runId: string) => void;
   onRetry: (runId: string) => void;
   onOpenSettings: () => void;
-  onOpenSystemView: () => void;
   onNotice: (msg: string) => void;
 }
 
@@ -198,22 +271,30 @@ export function ChatWorkbench({
   chatMsgs,
   chatBusy,
   actionBusy,
+  wechatPushError,
+  onClearWechatError,
   onSelectRun,
   onNewChat,
   onSend,
   onApproveDraft,
+  onCancel,
   onRetry,
   onOpenSettings,
-  onOpenSystemView,
   onNotice,
 }: Props) {
   const [input, setInput] = useState('');
   const [coverOk, setCoverOk] = useState(false);
+  const [copiedRich, setCopiedRich] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMsgs, chatBusy]);
+
+  useEffect(() => {
+    setReviewOpen(false);
+  }, [activeRunId]);
 
   // Check whether the active article run has a cover image without flashing broken icons.
   useEffect(() => {
@@ -248,11 +329,120 @@ export function ChatWorkbench({
         title?: string;
         body?: string;
         tags?: string[];
-        images?: { image_id: string; index: number; caption?: string; prompt: string; content_type: string; bytes: number; preview_url: string }[];
+        images?: {
+          image_id: string;
+          index: number;
+          caption?: string;
+          prompt: string;
+          content_type: string;
+          bytes: number;
+          preview_url: string;
+        }[];
       }
     | null
     | undefined;
   const studioImages = Array.isArray(artJson?.images) ? artJson!.images! : [];
+
+  const compiledArticle = useMemo(
+    () => (run?.article ? compileWeChatRichHtml(run.article.markdown) : null),
+    [run?.article]
+  );
+
+  const latestVerify = useMemo(() => {
+    const audit = pickLatestAuditByAction(trace?.audits, 'verify_review_completed');
+    if (!audit?.payload) return null;
+    const p = audit.payload as {
+      verdict?: string;
+      issue_count?: number;
+      summary?: string;
+      issues?: { type?: string; excerpt?: string; reason?: string }[];
+    };
+    return p;
+  }, [trace?.audits]);
+
+  const wechatDiag = useMemo(
+    () => (wechatPushError ? diagnoseWeChatError(wechatPushError) : null),
+    [wechatPushError]
+  );
+
+  const discoveredSources = useMemo(() => {
+    if (!trace) return [];
+    if (trace.documents.length > 0) {
+      return trace.documents.slice(0, 6).map((d) => ({
+        id: d.id,
+        title: d.title || d.canonical_url,
+        url: d.canonical_url,
+        host: d.site_name || (() => {
+          try {
+            return new URL(d.canonical_url).hostname;
+          } catch {
+            return '';
+          }
+        })(),
+      }));
+    }
+    return trace.snapshots.slice(0, 6).map((s) => ({
+      id: s.id,
+      title: s.canonical_url,
+      url: s.canonical_url,
+      host: (() => {
+        try {
+          return new URL(s.canonical_url).hostname;
+        } catch {
+          return '';
+        }
+      })(),
+    }));
+  }, [trace]);
+
+  const handleCopyWeChatRich = async () => {
+    if (!run?.article) return;
+    try {
+      const res = await copyWeChatRichText(run.article.markdown);
+      setCopiedRich(true);
+      window.setTimeout(() => setCopiedRich(false), 2400);
+      if (res.localImages.length > 0 || coverOk) {
+        onNotice('已复制公众号排版，去公众号编辑器 Ctrl+V 即可；配图可点旁边「下载配图」手动拖入');
+      } else {
+        onNotice('已复制公众号排版，直接去微信公众平台 Ctrl+V 粘贴即可');
+      }
+    } catch {
+      void navigator.clipboard.writeText(run.article.markdown);
+      onNotice('已复制正文文本');
+    }
+  };
+
+  const triggerDownloadUrl = (url: string, filename: string) => {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const handleDownloadArticleImages = () => {
+    if (!run) return;
+    let count = 0;
+    if (coverOk) {
+      triggerDownloadUrl(
+        withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`),
+        `00-cover.png`
+      );
+      count++;
+    }
+    const locals = compiledArticle?.localImages ?? [];
+    locals.forEach((im, idx) => {
+      const resolved = im.url.startsWith('/') ? withQueryToken(im.url) : im.url;
+      window.setTimeout(() => {
+        triggerDownloadUrl(resolved, `${String(idx + 1).padStart(2, '0')}-figure.png`);
+      }, (idx + 1) * 260);
+      count++;
+    });
+    if (count > 0) {
+      onNotice(`正在下载 ${count} 张配图，下载后直接拖进公众号编辑器即可`);
+    }
+  };
 
   const downloadText = (filename: string, text: string) => {
     const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
@@ -262,6 +452,19 @@ export function ChatWorkbench({
     a.click();
     URL.revokeObjectURL(a.href);
   };
+
+  const handleConfirmPushDraft = async () => {
+    const ok = await onApproveDraft();
+    if (ok) {
+      setReviewOpen(false);
+    } else {
+      setReviewOpen(false);
+    }
+  };
+
+  const totalArticleImages = (coverOk ? 1 : 0) + (compiledArticle?.localImages.length ?? 0);
+  const progressSteps = run ? getPipelineSteps(kind, run.status, Boolean(run.article)) : [];
+  const totalTokens = (run?.usage.input_tokens ?? 0) + (run?.usage.output_tokens ?? 0);
 
   return (
     <div className="cw-shell">
@@ -288,14 +491,16 @@ export function ChatWorkbench({
         </div>
 
         <div className="cw-top-actions">
-          <button type="button" className="tool-btn" onClick={onNewChat}>
+          <button type="button" className="tool-btn cw-press" onClick={onNewChat}>
             <Plus size={14} /> 新对话
           </button>
-          <button type="button" className="icon-btn" title="偏好与模型设置" onClick={onOpenSettings}>
+          <button
+            type="button"
+            className="icon-btn cw-press"
+            title="模型、微信与高级设置"
+            onClick={onOpenSettings}
+          >
             <Settings size={16} />
-          </button>
-          <button type="button" className="tool-btn" onClick={onOpenSystemView} title="查看内部运行图与调试信息">
-            <LayoutGrid size={14} /> 系统视图
           </button>
         </div>
       </header>
@@ -307,10 +512,17 @@ export function ChatWorkbench({
             {chatMsgs.length === 0 ? (
               <div className="cw-welcome">
                 <h1>今天想做什么？</h1>
-                <p>直接用大白话告诉我，查资料、写文章、配图、改稿我来办；满意了你再确认放进草稿箱。</p>
+                <p>
+                  直接用大白话告诉我，查资料、写文章、配图、改稿我直接开始做；过程全程透明，随时能喊停，定稿后一键复制排版或存进草稿箱。
+                </p>
                 <div className="cw-starters">
                   {STARTERS.map((s) => (
-                    <button key={s} type="button" className="cw-starter-btn" onClick={() => submit(s)}>
+                    <button
+                      key={s}
+                      type="button"
+                      className="cw-starter-btn cw-press"
+                      onClick={() => submit(s)}
+                    >
                       {s}
                     </button>
                   ))}
@@ -330,20 +542,35 @@ export function ChatWorkbench({
                     </div>
                   )}
                   <div className="cw-bubble-text">
-                    {m.content || (chatBusy && m.role === 'assistant' ? (
-                      <span className="cw-thinking"><Loader2 size={14} className="cw-spin" /> 正在处理…</span>
-                    ) : '')}
+                    {m.content ||
+                      (chatBusy && m.role === 'assistant' ? (
+                        <span className="cw-thinking">
+                          <Loader2 size={14} className="cw-spin" /> 正在处理…
+                        </span>
+                      ) : (
+                        ''
+                      ))}
                   </div>
                   {m.showSendDraft && (
-                    <button
-                      type="button"
-                      className="btn-blue"
-                      style={{ marginTop: 10, height: 32 }}
-                      disabled={actionBusy}
-                      onClick={onApproveDraft}
-                    >
-                      放进微信草稿箱
-                    </button>
+                    <div className="cw-inline-cta-row">
+                      <button
+                        type="button"
+                        className="btn-blue cw-press"
+                        style={{ height: 32 }}
+                        disabled={actionBusy}
+                        onClick={() => setReviewOpen(true)}
+                      >
+                        核对并存进草稿箱
+                      </button>
+                      <button
+                        type="button"
+                        className="tool-btn cw-press"
+                        style={{ height: 32 }}
+                        onClick={() => void handleCopyWeChatRich()}
+                      >
+                        直接复制公众号排版
+                      </button>
+                    </div>
                   )}
                 </div>
               ))
@@ -363,11 +590,11 @@ export function ChatWorkbench({
                     submit();
                   }
                 }}
-                placeholder="说一句话就行：写篇文章、配张封面、把标题改轻松点、做套小红书…"
+                placeholder="说一句话就行：写篇文章、配张封面、把标题改轻松点、做套小红书，或说「停一下」…"
               />
               <button
                 type="button"
-                className="btn-blue cw-send-btn"
+                className="btn-blue cw-send-btn cw-press"
                 disabled={chatBusy || !input.trim()}
                 onClick={() => submit()}
               >
@@ -382,54 +609,82 @@ export function ChatWorkbench({
           {!run ? (
             <div className="cw-empty-preview">
               <ImageIcon size={28} strokeWidth={1.5} />
-              <p>在左边说说你想做什么，成品会自动呈现在这里</p>
+              <p>在左边说说你想做什么，过程和成品都会实时呈现在这里</p>
             </div>
           ) : (
             <div className="cw-preview-card">
               <div className="cw-preview-head">
-                <div>
+                <div className="cw-head-status">
                   <span className={`cw-status ${failed ? 'err' : busyNow ? 'busy' : 'ok'}`}>
                     {busyNow && <Loader2 size={12} className="cw-spin" />}
                     {STATUS_ZH[run.status] ?? run.status}
                   </span>
+                  {busyNow && (
+                    <button
+                      type="button"
+                      className="cw-stop-btn cw-press"
+                      disabled={actionBusy}
+                      onClick={() => onCancel(run.id)}
+                    >
+                      <Square size={11} fill="currentColor" /> 停止任务
+                    </button>
+                  )}
                 </div>
+
                 <div className="cw-preview-actions">
                   {kind === 'intel_article' && run.article && (
                     <>
                       <button
                         type="button"
-                        className="tool-btn"
+                        className="btn-blue cw-press"
+                        onClick={() => void handleCopyWeChatRich()}
+                      >
+                        {copiedRich ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedRich ? '已复制排版' : '复制公众号排版'}
+                      </button>
+                      {totalArticleImages > 0 && (
+                        <button
+                          type="button"
+                          className="tool-btn cw-press"
+                          onClick={handleDownloadArticleImages}
+                        >
+                          <Download size={13} /> 下载配图 ({totalArticleImages})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="tool-btn cw-press"
+                        disabled={actionBusy || busyNow}
                         onClick={() => {
-                          void navigator.clipboard.writeText(run.article!.markdown);
-                          onNotice('已复制全文');
+                          onClearWechatError();
+                          setReviewOpen(true);
                         }}
                       >
-                        <Copy size={13} /> 复制正文
+                        {run.status === 'draft_pushed' ? '再存草稿箱' : '存微信草稿箱'}
                       </button>
                       <button
                         type="button"
-                        className="tool-btn"
-                        onClick={() => downloadText(`${run.article!.title || 'article'}.md`, run.article!.markdown)}
+                        className="icon-btn cw-press"
+                        title="下载 Markdown 源文件"
+                        onClick={() =>
+                          downloadText(`${run.article!.title || 'article'}.md`, run.article!.markdown)
+                        }
                       >
-                        <Download size={13} /> 下载
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-blue"
-                        disabled={actionBusy || busyNow}
-                        onClick={onApproveDraft}
-                      >
-                        {run.status === 'draft_pushed' ? '再推一次草稿箱' : '放进微信草稿箱'}
+                        <Download size={14} />
                       </button>
                     </>
                   )}
                   {kind === 'xhs_card' && artJson?.title && (
                     <button
                       type="button"
-                      className="btn-blue"
+                      className="btn-blue cw-press"
                       onClick={() => {
-                        const tags = (artJson.tags ?? []).map((t) => (t.startsWith('#') ? t : `#${t}`)).join(' ');
-                        void navigator.clipboard.writeText(`${artJson.title}\n\n${artJson.body ?? ''}\n\n${tags}`.trim());
+                        const tags = (artJson.tags ?? [])
+                          .map((t) => (t.startsWith('#') ? t : `#${t}`))
+                          .join(' ');
+                        void navigator.clipboard.writeText(
+                          `${artJson.title}\n\n${artJson.body ?? ''}\n\n${tags}`.trim()
+                        );
                         onNotice('已复制整套小红书文案');
                       }}
                     >
@@ -437,7 +692,12 @@ export function ChatWorkbench({
                     </button>
                   )}
                   {failed && (
-                    <button type="button" className="btn-blue" disabled={actionBusy} onClick={() => onRetry(run.id)}>
+                    <button
+                      type="button"
+                      className="btn-blue cw-press"
+                      disabled={actionBusy}
+                      onClick={() => onRetry(run.id)}
+                    >
                       <RefreshCw size={13} /> 再试一次
                     </button>
                   )}
@@ -445,16 +705,152 @@ export function ChatWorkbench({
               </div>
 
               <div className="cw-preview-scroll">
+                {/* Actionable WeChat push diagnostic card (never leaves user stuck on 40164 / 48001) */}
+                {wechatDiag && (
+                  <div className="cw-diag-card" role="alert">
+                    <div className="cw-diag-head">
+                      <AlertTriangle size={16} color="#B45309" />
+                      <strong>{wechatDiag.title}</strong>
+                      {wechatDiag.code && <span className="cw-diag-code">错误码 {wechatDiag.code}</span>}
+                      <button
+                        type="button"
+                        className="cw-diag-close"
+                        aria-label="收起提示"
+                        onClick={onClearWechatError}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                    <p className="cw-diag-summary">{wechatDiag.summary}</p>
+                    <ol className="cw-diag-steps">
+                      {wechatDiag.steps.map((st, idx) => (
+                        <li key={idx}>{st}</li>
+                      ))}
+                    </ol>
+                    <div className="cw-diag-actions">
+                      {wechatDiag.recommendRichCopy && run.article && (
+                        <button
+                          type="button"
+                          className="btn-blue cw-press"
+                          onClick={() => void handleCopyWeChatRich()}
+                        >
+                          <Copy size={13} /> 一键复制公众号排版（免白名单）
+                        </button>
+                      )}
+                      {wechatDiag.detectedIp && (
+                        <button
+                          type="button"
+                          className="tool-btn cw-press"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(wechatDiag.detectedIp!);
+                            onNotice(`已复制当前出口 IP：${wechatDiag.detectedIp}`);
+                          }}
+                        >
+                          <Copy size={13} /> 复制 IP：{wechatDiag.detectedIp}
+                        </button>
+                      )}
+                      {wechatDiag.recommendSettings && (
+                        <button
+                          type="button"
+                          className="tool-btn cw-press"
+                          onClick={onOpenSettings}
+                        >
+                          <Settings size={13} /> 去检查设置
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {failed && (
                   <div className="cw-error-box">
-                    <strong>这次没能完成</strong>
+                    <strong>{run.status === 'interrupted' ? '任务已停止' : '这次没能完成'}</strong>
                     <p>{run.error || '遇到一点意外，可以点右上角「再试一次」。'}</p>
                   </div>
                 )}
 
-                {kind === 'intel_article' && (
-                  run.article ? (
+                {/* Transparent Live Progress Card (while busy and article not yet shown) */}
+                {busyNow && (kind === 'intel_article' ? !run.article : studioImages.length === 0) && (
+                  <div className="cw-live-card">
+                    <div className="cw-live-head">
+                      <div>
+                        <h3>{STATUS_ZH[run.status] ?? '正在制作…'}</h3>
+                        <p>主题：{run.objective}</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="cw-stop-btn cw-press"
+                        disabled={actionBusy}
+                        onClick={() => onCancel(run.id)}
+                      >
+                        <Square size={11} fill="currentColor" /> 先停一下
+                      </button>
+                    </div>
+
+                    <div className="cw-step-rail">
+                      {progressSteps.map((s, idx) => (
+                        <div key={s.label} className={`cw-step-item ${s.state}`}>
+                          <span className="cw-step-dot">
+                            {s.state === 'done' ? (
+                              <Check size={11} />
+                            ) : s.state === 'active' ? (
+                              <Loader2 size={11} className="cw-spin" />
+                            ) : (
+                              <span className="tabular">{idx + 1}</span>
+                            )}
+                          </span>
+                          <span>{s.label}</span>
+                        </div>
+                      ))}
+                    </div>
+
+                    {kind === 'intel_article' && (discoveredSources.length > 0 || (trace?.counts.verified_claims ?? 0) > 0) && (
+                      <div className="cw-sources-box">
+                        <div className="cw-sources-head tabular">
+                          <span>已查到的参考资料</span>
+                          <span>
+                            {trace?.counts.snapshots ?? discoveredSources.length} 篇网页
+                            {(trace?.counts.verified_claims ?? 0) > 0
+                              ? ` · 已核对 ${trace!.counts.verified_claims} 条依据`
+                              : ''}
+                          </span>
+                        </div>
+                        <ul className="cw-sources-list">
+                          {discoveredSources.map((src) => (
+                            <li key={src.id}>
+                              <a href={src.url} target="_blank" rel="noreferrer">
+                                <span className="cw-source-title">{src.title}</span>
+                                {src.host && <span className="cw-source-host">{src.host}</span>}
+                                <ExternalLink size={11} />
+                              </a>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {trace && trace.checkpoints.length > 0 && (
+                      <div className="cw-live-log">
+                        {trace.checkpoints.slice(-3).map((cp) => (
+                          <div key={cp.id} className="cw-live-log-row">
+                            <CheckCircle2 size={12} color="#16A34A" />
+                            <span>{cp.summary}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {kind === 'intel_article' &&
+                  (run.article ? (
                     <div className="cw-doc-sheet">
+                      {busyNow && (
+                        <div className="cw-slim-busy">
+                          <Loader2 size={13} className="cw-spin" />
+                          <span>初稿已就绪，正在后台做最后润色与配图（可随时点上方「停止任务」保留当前版本）</span>
+                        </div>
+                      )}
                       {coverOk && (
                         <img
                           className="cw-cover-img"
@@ -463,20 +859,36 @@ export function ChatWorkbench({
                         />
                       )}
                       <ArticlePreview markdown={run.article.markdown} />
+
+                      {/* Honest lightweight usage summary */}
+                      {totalTokens > 0 && (
+                        <footer className="cw-usage-foot tabular">
+                          <span>
+                            本次消耗：输入 {run.usage.input_tokens.toLocaleString()} / 输出{' '}
+                            {run.usage.output_tokens.toLocaleString()} tokens
+                          </span>
+                          <span>
+                            {run.usage.cost_usd > 0
+                              ? `估算费用 $${run.usage.cost_usd.toFixed(4)}`
+                              : '模型未配置单价（未定价）'}
+                          </span>
+                        </footer>
+                      )}
                     </div>
-                  ) : busyNow ? (
-                    <div className="cw-progress-box">
-                      <Loader2 size={20} className="cw-spin" />
-                      <strong>{STATUS_ZH[run.status] ?? '正在制作…'}</strong>
-                      <p>主题：{run.objective}</p>
+                  ) : !busyNow && !failed ? (
+                    <div className="cw-empty-preview">
+                      <p>暂无正文内容</p>
                     </div>
-                  ) : !failed ? (
-                    <div className="cw-empty-preview"><p>暂无正文内容</p></div>
-                  ) : null
-                )}
+                  ) : null)}
 
                 {(kind === 'image_batch' || kind === 'xhs_card') && (
                   <div className="cw-studio-sheet">
+                    {busyNow && studioImages.length > 0 && (
+                      <div className="cw-slim-busy tabular">
+                        <Loader2 size={13} className="cw-spin" />
+                        <span>已生成 {studioImages.length} 张，正在继续生成剩余图片（可随时停止并保留已生成成果）</span>
+                      </div>
+                    )}
                     {kind === 'xhs_card' && artJson?.title && (
                       <div className="cw-xhs-copy">
                         <h2>{artJson.title}</h2>
@@ -490,13 +902,7 @@ export function ChatWorkbench({
                         )}
                       </div>
                     )}
-                    {studioImages.length === 0 && busyNow ? (
-                      <div className="cw-progress-box">
-                        <Loader2 size={20} className="cw-spin" />
-                        <strong>{STATUS_ZH[run.status] ?? '正在生成图片…'}</strong>
-                        <p>{run.objective}</p>
-                      </div>
-                    ) : (
+                    {studioImages.length > 0 && (
                       <div className={`cw-img-grid ${kind === 'xhs_card' ? 'portrait' : ''}`}>
                         {studioImages.map((img) => {
                           const src = withQueryToken(img.preview_url);
@@ -509,7 +915,9 @@ export function ChatWorkbench({
                                 <span>{img.caption || `第 ${img.index} 张`}</span>
                                 <a
                                   href={src}
-                                  download={`${kind === 'xhs_card' ? 'xhs' : 'img'}-${img.index}.${img.content_type.split('/')[1] || 'png'}`}
+                                  download={`${kind === 'xhs_card' ? 'xhs' : 'img'}-${img.index}.${
+                                    img.content_type.split('/')[1] || 'png'
+                                  }`}
                                 >
                                   <Download size={13} /> 下载
                                 </a>
@@ -526,6 +934,106 @@ export function ChatWorkbench({
           )}
         </section>
       </main>
+
+      {/* Anti-Rubber-Stamp Human Final Review Card before WeChat Draft Push */}
+      {reviewOpen && run?.article && (
+        <div className="modal-backdrop" onClick={() => !actionBusy && setReviewOpen(false)}>
+          <div className="cw-review-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="存入微信草稿箱前核对">
+            <div className="cw-review-head">
+              <div>
+                <h2>存入微信草稿箱前最后核对</h2>
+                <p>最终确认权一直在你手里；本操作仅写入公众号草稿箱，绝不会自动群发。</p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭"
+                onClick={() => !actionBusy && setReviewOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="cw-review-body">
+              <div className="cw-review-meta">
+                <div className="cw-review-title">{run.article.title}</div>
+                <div className="cw-review-sub tabular">
+                  <span>约 {run.article.markdown.length} 字</span>
+                  <span>·</span>
+                  <span>{coverOk ? '已配自定义封面' : '使用默认封面'}</span>
+                  <span>·</span>
+                  <span>
+                    {run.usage.cost_usd > 0
+                      ? `本次约 $${run.usage.cost_usd.toFixed(4)}`
+                      : `已用 ${totalTokens.toLocaleString()} tokens（未定价）`}
+                  </span>
+                </div>
+              </div>
+
+              {coverOk && (
+                <img
+                  className="cw-review-cover"
+                  src={withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`)}
+                  alt="即将上传的封面预览"
+                />
+              )}
+
+              {latestVerify && (
+                <div
+                  className={`cw-review-verify ${
+                    latestVerify.verdict === 'pass' && (latestVerify.issue_count ?? 0) === 0 ? 'ok' : 'warn'
+                  }`}
+                >
+                  <div className="cw-review-verify-head">
+                    <strong>
+                      {latestVerify.verdict === 'pass' && (latestVerify.issue_count ?? 0) === 0
+                        ? '自检通过，未发现明显问题'
+                        : `自检提醒（${latestVerify.issue_count ?? latestVerify.issues?.length ?? 0} 处建议留意）`}
+                    </strong>
+                  </div>
+                  {latestVerify.summary && <p>{latestVerify.summary}</p>}
+                  {Array.isArray(latestVerify.issues) && latestVerify.issues.length > 0 && (
+                    <ul>
+                      {latestVerify.issues.slice(0, 4).map((it, idx) => (
+                        <li key={idx}>
+                          {it.excerpt ? `「${it.excerpt.slice(0, 32)}」：` : ''}
+                          {it.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="cw-review-safety">
+                <ShieldCheck size={15} color="#15803D" />
+                <span>安全保证：仅调用微信草稿箱保存接口，无群发权限；内容改动后需重新核对。</span>
+              </div>
+            </div>
+
+            <div className="cw-review-foot">
+              <button
+                type="button"
+                className="tool-btn cw-press"
+                style={{ flex: 1, justifyContent: 'center', height: 38 }}
+                disabled={actionBusy}
+                onClick={() => setReviewOpen(false)}
+              >
+                返回修改
+              </button>
+              <button
+                type="button"
+                className="btn-blue cw-press"
+                style={{ flex: 1, justifyContent: 'center', height: 38 }}
+                disabled={actionBusy}
+                onClick={() => void handleConfirmPushDraft()}
+              >
+                {actionBusy ? '正在存入草稿箱…' : '我已核对，存入草稿箱'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

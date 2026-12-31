@@ -747,6 +747,103 @@ pub async fn fork_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>, 
 
 /// Retries an `interrupted` or `failed` run honestly without mutating audit history:
 /// - if a frozen evidence bundle exists, resumes at drafting via `fork_from_bundle` (zero re-collection cost);
+pub fn is_active_run_status(status: &str) -> bool {
+    matches!(
+        status,
+        "planned"
+            | "collecting"
+            | "decomposing"
+            | "freezing"
+            | "drafting"
+            | "expanding_prompt"
+            | "planning_cards"
+            | "generating_images"
+    )
+}
+
+/// Cooperatively cancels an in-flight workflow run via Core NATS (`SUBJECT_RUN_CANCEL`),
+/// immediately preserving any completed draft/evidence/images.
+pub async fn cancel_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
+    let mut run = match st.pg.get_run(run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "任务不存在" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    if !is_active_run_status(&run.status) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "当前任务已结束，无需停止" })),
+        )
+            .into_response();
+    }
+
+    if let Some(nats) = &st.nats {
+        let _ = nats
+            .publish_core_json(
+                infra_nats::SUBJECT_RUN_CANCEL,
+                &serde_json::json!({ "run_id": run.id.to_string(), "reason": "user_requested" }),
+            )
+            .await;
+    }
+
+    let preserved_article = run.article.is_some();
+    let img_count = run
+        .artifact_json
+        .as_ref()
+        .and_then(|v| v.get("images"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if preserved_article {
+        run.status = "awaiting_human_approval".into();
+        run.error = None;
+    } else {
+        run.status = "interrupted".into();
+        run.error = Some(if img_count > 0 {
+            format!("已按你的要求停止（已保留已生成的 {img_count} 张图片）")
+        } else if run.evidence_bundle.is_some() {
+            "已按你的要求停止（已保留收集到的参考资料，点「再试一次」可直接续写）".into()
+        } else {
+            "已按你的要求停止（可以随时点「再试一次」或换个要求重来）".into()
+        });
+    }
+    run.updated_at = Utc::now();
+    if let Err(e) = st.pg.upsert_run(&run).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
+    let _ = st
+        .pg
+        .append_audit_chain(
+            run.tenant_id,
+            "user",
+            "run_cancel_requested",
+            run.id,
+            serde_json::json!({
+                "final_status": run.status,
+                "preserved_article": preserved_article,
+                "preserved_images": img_count,
+            }),
+        )
+        .await;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "run_id": run.id,
+            "status": run.status,
+            "preserved_article": preserved_article,
+            "preserved_images": img_count,
+            "message": if preserved_article {
+                "已停止后续优化，已保留当前初稿"
+            } else {
+                "已停止当前任务，前面完成的进度已保留"
+            }
+        })),
+    )
+        .into_response()
+}
+
 /// - otherwise restarts collection via `start_workflow` using the original topic title/query/budget.
 pub async fn retry_run(State(st): State<GatewayState>, Path(run_id): Path<Uuid>) -> impl IntoResponse {
     let run = match st.pg.get_run(run_id).await {

@@ -15,8 +15,10 @@ use shared_kernel::sha256_hex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
+
+pub(crate) const CANCELLED_ERR: &str = "__RUN_CANCELLED__";
 
 pub(crate) struct OrchestratorHandle {
     pub(crate) pg: Arc<PostgresStore>,
@@ -26,9 +28,33 @@ pub(crate) struct OrchestratorHandle {
     pub(crate) ingestor_url: String,
     pub(crate) tx: broadcast::Sender<AgUiEventFrame>,
     pub(crate) seq: Arc<AtomicU64>,
+    pub(crate) cancel_rx: watch::Receiver<bool>,
 }
 
 impl OrchestratorHandle {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<(), String> {
+        if self.is_cancelled() {
+            Err(CANCELLED_ERR.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) async fn wait_cancelled(&self) {
+        let mut rx = self.cancel_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
     pub(crate) async fn emit_frame(
         &self,
         run_id: Uuid,
@@ -140,21 +166,21 @@ pub(crate) async fn execute_pipeline(
     run.status = "collecting".into();
     h.pg.upsert_run(run).await.map_err(|e| e.to_string())?;
 
+    h.check_cancelled()?;
     let t0 = Instant::now();
     let mut ing_client = IngestionServiceClient::connect(h.ingestor_url.clone())
         .await
         .map_err(|e| format!("连接 intel-ingestor gRPC 失败：{e}"))?;
-    let ing_resp = ing_client
-        .search_and_ingest(SearchAndIngestRequest {
+    let ing_resp = tokio::select! {
+        _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+        res = ing_client.search_and_ingest(SearchAndIngestRequest {
             tenant_id: run.tenant_id.to_string(),
             topic_id: run.topic_id.to_string(),
             query: query.into(),
             max_sources,
             traceparent: traceparent.into(),
-        })
-        .await
-        .map_err(|e| format!("ingestor SearchAndIngest 失败：{e}"))?
-        .into_inner();
+        }) => res.map_err(|e| format!("ingestor SearchAndIngest 失败：{e}"))?.into_inner(),
+    };
 
     let cp_collect = record_checkpoint(
         h,
@@ -204,6 +230,7 @@ pub(crate) async fn execute_pipeline(
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut verified_claims = Vec::new();
     while Instant::now() < deadline {
+        h.check_cancelled()?;
         let doc_cnt = h.pg.count_documents_for_topic(run.tenant_id, run.topic_id).await.unwrap_or(0);
         verified_claims = h
             .pg
@@ -216,7 +243,10 @@ pub(crate) async fn execute_pipeline(
         if !verified_claims.is_empty() && t1.elapsed() >= Duration::from_secs(12) {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::select! {
+            _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+            _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+        }
     }
 
     if verified_claims.is_empty() {
@@ -331,10 +361,11 @@ pub(crate) async fn draft_and_audit(
         });
     };
 
+    h.check_cancelled()?;
     let policy = h.router.policy().await;
-    let llm_resp = h
-        .router
-        .complete_stream(
+    let llm_resp = tokio::select! {
+        _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+        res = h.router.complete_stream(
             LlmRequest {
                 role: ModelRole::Draft,
                 static_system_prefix: policy.writer_prompt.clone(),
@@ -348,9 +379,8 @@ pub(crate) async fn draft_and_audit(
                 prefer_pro: true,
             },
             &cb,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        ) => res.map_err(|e| e.to_string())?,
+    };
     tracing::info!(
         provider_id = %llm_resp.provider_id,
         model = %llm_resp.model,
@@ -417,9 +447,12 @@ pub(crate) async fn draft_and_audit(
     // Non-destructive: records findings in `verify_and_review` checkpoint right before human Ed25519 approval.
     let mut current_article = article;
     let mut last_cp = cp_draft;
+    h.check_cancelled()?;
     if h.router.has_ready_provider(ModelRole::Verify).await {
-        let (v_cp, mut last_report) =
-            run_verify_review(h, run, branch_id, last_cp, &current_article, &evidence_text).await;
+        let (v_cp, mut last_report) = tokio::select! {
+            _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+            res = run_verify_review(h, run, branch_id, last_cp, &current_article, &evidence_text) => res,
+        };
         if let Some(id) = v_cp {
             last_cp = Some(id);
         }
@@ -427,6 +460,7 @@ pub(crate) async fn draft_and_audit(
         // Part A: optional autonomous revise -> re-verify loop (stops cleanly on pass or max rounds).
         let max_auto = policy.auto_revise_max_rounds.clamp(0, 3);
         for round in 1..=max_auto {
+            h.check_cancelled()?;
             let Some(rep) = last_report.as_ref() else {
                 break;
             };
@@ -557,11 +591,15 @@ pub(crate) async fn draft_and_audit(
     }
 
     // Part A: optional autonomous bespoke cover generation (non-destructive if upstream fails).
+    h.check_cancelled()?;
     if policy.auto_generate_cover
         && h.router.has_ready_provider(ModelRole::Image).await
         && let Some(seaweed) = &h.seaweed
     {
-        auto_generate_cover_for_run(h, seaweed, run, branch_id, last_cp, &current_article).await;
+        tokio::select! {
+            _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
+            _ = auto_generate_cover_for_run(h, seaweed, run, branch_id, last_cp, &current_article) => {}
+        }
     }
 
     run.status = "awaiting_human_approval".into();
