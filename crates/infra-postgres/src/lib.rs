@@ -22,7 +22,203 @@ impl PostgresStore {
             .connect(database_url)
             .await
             .map_err(|e| PortError::Storage(format!("连接 PostgreSQL 18 失败：{e}")))?;
-        Ok(Self { pool })
+        let store = Self { pool };
+        store.ensure_runtime_tables().await?;
+        Ok(store)
+    }
+
+    /// Idempotently creates additive P0 tables so existing PG18 volumes upgrade smoothly on boot.
+    pub async fn ensure_runtime_tables(&self) -> Result<(), PortError> {
+        const DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id UUID PRIMARY KEY DEFAULT uuidv7(),
+    tenant_id UUID NOT NULL,
+    session_key TEXT NOT NULL,
+    run_id UUID REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages (tenant_id, session_key, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_run ON chat_messages (tenant_id, run_id, created_at ASC);
+CREATE TABLE IF NOT EXISTS article_revisions (
+    id UUID PRIMARY KEY DEFAULT uuidv7(),
+    tenant_id UUID NOT NULL,
+    run_id UUID NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    article_sha256 TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_article_revisions_run ON article_revisions (tenant_id, run_id, created_at DESC);
+"#;
+        self.run_migration_sql(DDL).await
+    }
+
+    pub async fn insert_chat_message(
+        &self,
+        tenant_id: Uuid,
+        session_key: &str,
+        run_id: Option<Uuid>,
+        role: &str,
+        content: &str,
+        meta_json: serde_json::Value,
+    ) -> Result<Uuid, PortError> {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO chat_messages (id, tenant_id, session_key, run_id, role, content, meta_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .bind(session_key)
+        .bind(run_id)
+        .bind(role)
+        .bind(content)
+        .bind(meta_json)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| PortError::Storage(format!("写入对话记录失败：{e}")))?;
+        Ok(id)
+    }
+
+    pub async fn list_chat_messages_for_run(
+        &self,
+        tenant_id: Uuid,
+        run_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>, PortError> {
+        let rows = sqlx::query(
+            "SELECT id, role, content, meta_json, created_at
+             FROM chat_messages
+             WHERE tenant_id = $1 AND run_id = $2
+             ORDER BY created_at ASC
+             LIMIT $3",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| PortError::Storage(format!("读取任务对话记录失败：{e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let id: Uuid = r.get("id");
+                let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
+                serde_json::json!({
+                    "id": id.to_string(),
+                    "role": r.get::<String, _>("role"),
+                    "content": r.get::<String, _>("content"),
+                    "meta": r.get::<serde_json::Value, _>("meta_json"),
+                    "created_at": created_at,
+                })
+            })
+            .collect())
+    }
+
+    pub async fn push_article_revision(
+        &self,
+        tenant_id: Uuid,
+        run_id: Uuid,
+        title: &str,
+        markdown: &str,
+        article_sha256: &str,
+        reason: &str,
+    ) -> Result<Uuid, PortError> {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO article_revisions (id, tenant_id, run_id, title, markdown, article_sha256, reason)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .bind(run_id)
+        .bind(title)
+        .bind(markdown)
+        .bind(article_sha256)
+        .bind(reason)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| PortError::Storage(format!("写入文章历史版本失败：{e}")))?;
+        Ok(id)
+    }
+
+    pub async fn list_article_revisions(
+        &self,
+        tenant_id: Uuid,
+        run_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>, PortError> {
+        let rows = sqlx::query(
+            "SELECT id, title, article_sha256, reason, created_at
+             FROM article_revisions
+             WHERE tenant_id = $1 AND run_id = $2
+             ORDER BY created_at DESC
+             LIMIT $3",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .bind(limit.clamp(1, 50))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| PortError::Storage(format!("查询文章历史版本失败：{e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let id: Uuid = r.get("id");
+                let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
+                serde_json::json!({
+                    "id": id.to_string(),
+                    "title": r.get::<String, _>("title"),
+                    "article_sha256": r.get::<String, _>("article_sha256"),
+                    "reason": r.get::<String, _>("reason"),
+                    "created_at": created_at,
+                })
+            })
+            .collect())
+    }
+
+    pub async fn pop_latest_article_revision(
+        &self,
+        tenant_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<Option<(Uuid, String, String, String, String)>, PortError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let row = sqlx::query(
+            "SELECT id, title, markdown, article_sha256, reason
+             FROM article_revisions
+             WHERE tenant_id = $1 AND run_id = $2
+             ORDER BY created_at DESC
+             LIMIT 1
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| PortError::Storage(format!("读取待撤回版本失败：{e}")))?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let id: Uuid = r.get("id");
+        let title: String = r.get("title");
+        let markdown: String = r.get("markdown");
+        let sha: String = r.get("article_sha256");
+        let reason: String = r.get("reason");
+        sqlx::query("DELETE FROM article_revisions WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| PortError::Storage(format!("移除已撤回版本记录失败：{e}")))?;
+        tx.commit().await.map_err(|e| PortError::Storage(e.to_string()))?;
+        Ok(Some((id, title, markdown, sha, reason)))
     }
 
     pub async fn connect_from_env() -> Result<Self, PortError> {

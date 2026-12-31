@@ -1232,8 +1232,130 @@ code, pre, kbd { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Me
   color: var(--ink-2);
   border-radius: 0 8px 8px 0;
 }
-.cw-article ul { padding-left: 20px; margin: 0 0 14px; }
+.cw-article ul, .cw-article ol { padding-left: 22px; margin: 0 0 14px; }
 .cw-article li { margin-bottom: 6px; }
+.cw-code-block {
+  margin: 14px 0;
+  padding: 13px 15px;
+  border-radius: 12px;
+  background: #FAF9F6;
+  border: 1px solid rgba(17, 19, 24, 0.08);
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.cw-code-block code { background: transparent; padding: 0; }
+.cw-hr { border: none; border-top: 1px solid rgba(17, 19, 24, 0.08); margin: 20px 0; }
+
+/* Interactive surgical block edit + single-image in-place regen */
+.cw-block {
+  position: relative;
+  border-radius: 12px;
+  padding: 4px 10px;
+  margin: 0 -10px 6px;
+  border: 1.5px solid transparent;
+  transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.cw-block.editable:hover { background: #FAF9F6; border-color: rgba(17, 19, 24, 0.06); }
+.cw-block.selected { background: #EFF6FF; border-color: #93C5FD; }
+.cw-block.fresh { background: #F0FDF4; border-color: #86EFAC; }
+.cw-block-edit-pill {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(17, 19, 24, 0.1);
+  background: rgba(255, 255, 255, 0.94);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease;
+}
+.cw-block:hover .cw-block-edit-pill,
+.cw-block.selected .cw-block-edit-pill,
+.cw-block-edit-pill:focus-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+.cw-block.selected .cw-block-edit-pill {
+  background: #2563EB;
+  border-color: #2563EB;
+  color: #FFFFFF;
+}
+
+.cw-target-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 8px;
+  padding: 7px 11px;
+  border-radius: 11px;
+  background: #EFF6FF;
+  border: 1px solid #BFDBFE;
+  color: #1E3A8A;
+  font-size: 12px;
+  animation: cw-enter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.cw-target-chip span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cw-target-chip button {
+  background: transparent;
+  border: none;
+  color: #1D4ED8;
+  cursor: pointer;
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 6px;
+}
+.cw-composer.targeting { border-color: #60A5FA; background: #FFFFFF; }
+
+.cw-img-stage { position: relative; }
+.cw-cover-stage { margin-bottom: 20px; }
+.cw-cover-stage .cw-cover-img { margin-bottom: 0; }
+.cw-img-regen-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  background: rgba(17, 19, 24, 0.72);
+  backdrop-filter: blur(8px);
+  color: #FFFFFF;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cw-img-regen-btn:hover:not(:disabled) { background: rgba(17, 19, 24, 0.88); }
+.cw-img-regen-btn:disabled { opacity: 0.65; cursor: not-allowed; }
+.cw-img-foot-actions { display: inline-flex; align-items: center; gap: 10px; }
+.cw-mini-link {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.cw-mini-link:hover:not(:disabled) { color: var(--blue); }
+.cw-mini-link:disabled { opacity: 0.5; cursor: not-allowed; }
+
 .cw-figure { margin: 18px 0; }
 .cw-figure img { width: 100%; border-radius: 10px; border: 1px solid var(--border); display: block; }
 .cw-figure figcaption { margin-top: 6px; font-size: 12px; color: var(--muted); text-align: center; }

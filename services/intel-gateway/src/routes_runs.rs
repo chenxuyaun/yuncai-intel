@@ -334,6 +334,21 @@ pub async fn generate_illustration(
     let mut appended = false;
     let mut new_sha256: Option<String> = None;
     if body.append_to_article.unwrap_or(true)
+        && let Some(prev_art) = run.article.clone()
+    {
+        let _ = st
+            .pg
+            .push_article_revision(
+                run.tenant_id,
+                run.id,
+                &prev_art.title,
+                &prev_art.markdown,
+                &prev_art.article_sha256,
+                "插入正文配图",
+            )
+            .await;
+    }
+    if body.append_to_article.unwrap_or(true)
         && let Some(article) = run.article.as_mut()
     {
         let md_img = format!("![{alt}]({local_url})");
@@ -992,8 +1007,22 @@ pub async fn update_article(
     } else {
         (Vec::new(), Vec::new(), 1.0)
     };
+    if let Some(prev_art) = &run.article {
+        let _ = st
+            .pg
+            .push_article_revision(
+                run.tenant_id,
+                run.id,
+                &prev_art.title,
+                &prev_art.markdown,
+                &prev_art.article_sha256,
+                "手动保存改稿",
+            )
+            .await;
+    }
     let article_id = run.article.as_ref().map(|a| a.id).unwrap_or_else(Uuid::now_v7);
     let new_hash = sha256_hex(clean_md.as_bytes());
+
     run.article = Some(ArticleDraft {
         id: article_id,
         run_id: run.id,
@@ -1141,6 +1170,18 @@ pub async fn revise_article(
     run.usage.cached_input_tokens += draft_resp.cached_input_tokens;
     run.usage.output_tokens += draft_resp.output_tokens;
     run.usage.cost_usd += draft_resp.cost_usd;
+
+    let _ = st
+        .pg
+        .push_article_revision(
+            run.tenant_id,
+            run.id,
+            &prev_article.title,
+            &prev_article.markdown,
+            &prev_article.article_sha256,
+            "全文审校修订",
+        )
+        .await;
 
     run.article = Some(ArticleDraft {
         id: prev_article.id,

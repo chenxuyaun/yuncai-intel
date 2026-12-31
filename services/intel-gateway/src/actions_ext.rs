@@ -42,6 +42,29 @@ pub fn ext_tool_catalog_json() -> Vec<serde_json::Value> {
             }
         }),
         serde_json::json!({
+            "name": "intel_edit_block",
+            "description": "只局部修改文章中指定的单个段落块（0-based block_index），其余段落字节级原样保留，并保存上一版以便一键撤回",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "block_index": { "type": "integer", "description": "0-based 段落块索引" },
+                    "instruction": { "type": "string", "description": "本段的具体修改要求" }
+                },
+                "required": ["block_index", "instruction"]
+            }
+        }),
+        serde_json::json!({
+            "name": "intel_undo_article",
+            "description": "将文章撤回到上一版快照（自动重算 SHA-256 并记录审计链）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" }
+                }
+            }
+        }),
+        serde_json::json!({
             "name": "intel_derive_platform",
             "description": "基于当前文章派生小红书（xiaohongshu）或 X 线程（x_thread）文案并校验引用编号",
             "inputSchema": {
@@ -169,6 +192,28 @@ pub async fn execute_ext_tool(
             let _ = redaction::redact_json_value(&mut val);
             Ok(val)
         }.await),
+        "intel_edit_block" => Some(async {
+            let run_id = resolve_run(args, default_run_id)?;
+            let block_index = args
+                .get("block_index")
+                .and_then(|v| v.as_u64())
+                .ok_or("缺少整数 block_index")? as usize;
+            let instruction = args
+                .get("instruction")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("缺少 instruction")?;
+            crate::routes_edit::apply_block_patch(st, actor, run_id, block_index, instruction, None, false)
+                .await
+                .map_err(|(_, m)| m)
+        }.await),
+        "intel_undo_article" => Some(async {
+            let run_id = resolve_run(args, default_run_id)?;
+            crate::routes_edit::apply_article_undo(st, actor, run_id)
+                .await
+                .map_err(|(_, m)| m)
+        }.await),
         "intel_update_article" => Some(async {
             let run_id = resolve_run(args, default_run_id)?;
             let clean_md = args
@@ -179,6 +224,19 @@ pub async fn execute_ext_tool(
                 .ok_or("markdown 不能为空")?
                 .to_string();
             let mut run = st.pg.get_run(run_id).await.map_err(|e| e.to_string())?.ok_or("任务不存在")?;
+            if let Some(prev_art) = &run.article {
+                let _ = st
+                    .pg
+                    .push_article_revision(
+                        run.tenant_id,
+                        run.id,
+                        &prev_art.title,
+                        &prev_art.markdown,
+                        &prev_art.article_sha256,
+                        "对话更新全文",
+                    )
+                    .await;
+            }
             let title = args
                 .get("title")
                 .and_then(|v| v.as_str())

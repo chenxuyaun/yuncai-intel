@@ -18,6 +18,7 @@ services:
       - pg18_data:/var/lib/postgresql
       - ./migrations/postgres/0001_init.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
       - ./migrations/postgres/0002_workflow_kind.sql:/docker-entrypoint-initdb.d/0002_workflow_kind.sql:ro
+      - ./migrations/postgres/0003_chat_and_revisions.sql:/docker-entrypoint-initdb.d/0003_chat_and_revisions.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U intel -d yuncai_intel"]
       interval: 5s

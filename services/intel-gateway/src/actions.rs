@@ -486,6 +486,17 @@ pub async fn execute_safe_tool(
                 .unwrap_or_else(|| prev_article.title.clone());
             let audit = audit_article_citations(&revised_md, &bundle);
             let new_hash = sha256_hex(revised_md.as_bytes());
+            let _ = st
+                .pg
+                .push_article_revision(
+                    run.tenant_id,
+                    run.id,
+                    &prev_article.title,
+                    &prev_article.markdown,
+                    &prev_article.article_sha256,
+                    "对话指令改稿",
+                )
+                .await;
             run.article = Some(ArticleDraft {
                 id: prev_article.id,
                 run_id: run.id,
@@ -671,6 +682,19 @@ pub async fn execute_safe_tool(
                 format!("http://{bind}")
             });
             let url = format!("{base_url}/api/v1/runs/{run_id}/illustrations/{image_id}");
+            if let Some(prev_art) = run.article.clone() {
+                let _ = st
+                    .pg
+                    .push_article_revision(
+                        run.tenant_id,
+                        run.id,
+                        &prev_art.title,
+                        &prev_art.markdown,
+                        &prev_art.article_sha256,
+                        "对话插入配图",
+                    )
+                    .await;
+            }
             if let Some(article) = run.article.as_mut() {
                 article.markdown = insert_markdown_image_after_section(&article.markdown, section_idx, &format!("![{alt}]({url})"));
                 article.article_sha256 = sha256_hex(article.markdown.as_bytes());

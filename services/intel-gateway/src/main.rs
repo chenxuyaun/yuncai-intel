@@ -4,6 +4,7 @@ mod auth;
 mod manifest;
 mod redaction;
 mod routes_assistant;
+mod routes_edit;
 mod routes_runs;
 mod routes_settings;
 mod settings;
@@ -88,7 +89,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/runs/{run_id}/cover", post(routes_runs::generate_cover).get(routes_runs::get_cover))
         .route("/api/v1/runs/{run_id}/illustrations", post(routes_runs::generate_illustration))
         .route("/api/v1/runs/{run_id}/illustrations/{image_id}", get(routes_runs::get_illustration))
+        .route("/api/v1/runs/{run_id}/illustrations/{image_id}/regenerate", post(routes_edit::regenerate_illustration))
         .route("/api/v1/runs/{run_id}/studio-images/{image_id}", get(routes_runs::get_studio_image))
+        .route("/api/v1/runs/{run_id}/studio-images/{image_id}/regenerate", post(routes_edit::regenerate_studio_image))
+        .route("/api/v1/runs/{run_id}/messages", get(routes_edit::get_run_messages))
+        .route("/api/v1/runs/{run_id}/article/revisions", get(routes_edit::list_article_revisions))
+        .route("/api/v1/runs/{run_id}/article/patch-block", post(routes_edit::patch_article_block))
+        .route("/api/v1/runs/{run_id}/article/undo", post(routes_edit::undo_article))
         .route("/api/v1/command/overview", get(routes_runs::command_overview))
         .route("/api/v1/runs", post(routes_runs::start_run))
         .route("/api/v1/runs/{run_id}", get(routes_runs::get_run))

@@ -40,6 +40,8 @@ const REACT_SYSTEM_PREFIX: &str = r#"你是「云说情报」的智能体调度�
 - intel_start_xhs_card: { "topic": "笔记主题", "count": 3, "size": "864x1152", "style_hint": "可选" }
 - intel_fork_run: { "run_id": "可选", "editorial_feedback": "新角度" }
 - intel_revise_article: { "run_id": "可选", "extra_note": "可选要求" }
+- intel_edit_block: { "run_id": "可选", "block_index": 0, "instruction": "只改这一段的要求" } （精准局部改某一段，不碰其他段落，支持撤回）
+- intel_undo_article: { "run_id": "可选" } （撤回文章到上一版）
 - intel_update_article: { "run_id": "可选", "title": "可选", "markdown": "完整正文" }
 - intel_derive_platform: { "run_id": "可选", "platform": "xiaohongshu|x_thread", "tone": "可选" }
 - intel_generate_cover: { "run_id": "可选", "prompt": "可选", "size": "1280x544" }
@@ -320,6 +322,7 @@ pub async fn assistant_chat(
         // Multi-step ReAct Loop (Observe -> Think -> Act -> Observe)
         let mut observations = Vec::new();
         let mut tool_summary_lines = Vec::new();
+        let mut persisted_tools: Vec<serde_json::Value> = Vec::new();
         let mut seen_calls = HashSet::new();
         let mut total_cost = 0.0f64;
         let mut total_in = 0u64;
@@ -419,6 +422,7 @@ pub async fn assistant_chat(
                                 ),
                         );
                         tool_summary_lines.push(format!("- [成功] {tool_name}: {summary}{}", diff.as_deref().map(|d| format!("（{d}）")).unwrap_or_default()));
+                        persisted_tools.push(serde_json::json!({ "tool": tool_name, "ok": true, "summary": summary }));
                         observations.push(format!(
                             "第{step_num}步 {tool_name} 成功：{}",
                             compact_json_excerpt(&res, 900)
@@ -442,6 +446,7 @@ pub async fn assistant_chat(
                                 ),
                         );
                         tool_summary_lines.push(format!("- [失败] {tool_name}: {err}"));
+                        persisted_tools.push(serde_json::json!({ "tool": tool_name, "ok": false, "summary": err }));
                         observations.push(format!("第{step_num}步 {tool_name} 失败：{err}"));
                     }
                 }
@@ -551,6 +556,34 @@ pub async fn assistant_chat(
                 total_cost += resp.cost_usd;
                 total_in += resp.input_tokens;
                 total_out += resp.output_tokens;
+                let tenant_id = default_tenant_id();
+                let session_key = effective_run_id
+                    .map(|rid| format!("run:{rid}"))
+                    .unwrap_or_else(|| "scratch".to_string());
+                let _ = pg
+                    .insert_chat_message(
+                        tenant_id,
+                        &session_key,
+                        effective_run_id,
+                        "user",
+                        body.message.trim(),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                let _ = pg
+                    .insert_chat_message(
+                        tenant_id,
+                        &session_key,
+                        effective_run_id,
+                        "assistant",
+                        resp.content.trim(),
+                        serde_json::json!({
+                            "tools": persisted_tools,
+                            "approval_run_id": if need_human_approval { effective_run_id.map(|r| r.to_string()) } else { None },
+                            "cost_usd": total_cost,
+                        }),
+                    )
+                    .await;
                 let _ = tx.send(
                     Event::default().event("done").data(
                         serde_json::json!({

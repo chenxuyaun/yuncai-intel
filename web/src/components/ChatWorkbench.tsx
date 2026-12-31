@@ -8,6 +8,7 @@ import {
   ExternalLink,
   ImageIcon,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   Send,
@@ -15,9 +16,11 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Undo2,
   X,
 } from 'lucide-react';
 import { withQueryToken } from '../utils/apiAuth';
+import { extractIllustrationId, splitMarkdownBlocks, type MarkdownBlock } from '../utils/markdownBlocks';
 import { pickLatestAuditByAction } from '../utils/traceHelpers';
 import { compileWeChatRichHtml, copyWeChatRichText } from '../utils/wechatHtml';
 import { diagnoseWeChatError } from '../utils/wechatDiagnostics';
@@ -42,6 +45,8 @@ const TOOL_LABELS: Record<string, string> = {
   intel_start_xhs_card: '开始做小红书图文',
   intel_fork_run: '换个角度重写',
   intel_revise_article: '按意见修改稿件',
+  intel_edit_block: '局部改写段落',
+  intel_undo_article: '撤回上一版',
   intel_update_article: '保存改稿',
   intel_derive_platform: '改写其他平台文案',
   intel_generate_cover: '生成封面图',
@@ -106,111 +111,161 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   });
 }
 
-/** Lightweight, safe Markdown renderer for comfortable article reading. */
-function ArticlePreview({ markdown }: { markdown: string }) {
-  const lines = markdown.split('\n');
-  const blocks: ReactNode[] = [];
-  let i = 0;
+/** Block-aligned Markdown renderer supporting surgical per-paragraph tweaks & inline image regen. */
+function ArticlePreview({
+  markdown,
+  selectedBlockIndex,
+  justUpdatedBlockIndex,
+  regenBusyKey,
+  onSelectBlock,
+  onRegenIllustration,
+}: {
+  markdown: string;
+  selectedBlockIndex: number | null;
+  justUpdatedBlockIndex: number | null;
+  regenBusyKey: string | null;
+  onSelectBlock: (block: MarkdownBlock) => void;
+  onRegenIllustration: (imageId: string) => void;
+}) {
+  const blocks = useMemo(() => splitMarkdownBlocks(markdown), [markdown]);
 
-  while (i < lines.length) {
-    const raw = lines[i];
-    const line = raw.trim();
-    if (!line) {
-      i++;
-      continue;
+  const renderBlockContent = (b: MarkdownBlock): ReactNode => {
+    const t = b.raw.trim();
+    if (b.kind === 'code') {
+      const inner = t
+        .replace(/^```[^\n]*\n?/, '')
+        .replace(/\n?```$/, '');
+      return (
+        <pre className="cw-code-block">
+          <code>{inner}</code>
+        </pre>
+      );
     }
-    const imgMatch = line.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
-    if (imgMatch) {
-      const src = imgMatch[2].startsWith('/') ? withQueryToken(imgMatch[2]) : imgMatch[2];
-      blocks.push(
-        <figure key={i} className="cw-figure">
-          <img src={src} alt={imgMatch[1] || '配图'} />
-          {imgMatch[1] && imgMatch[1] !== '正文配图' && <figcaption>{imgMatch[1]}</figcaption>}
+    if (b.kind === 'image') {
+      const m = t.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      if (!m) return <p>{t}</p>;
+      const alt = m[1] || '配图';
+      const rawUrl = m[2];
+      const src = rawUrl.startsWith('/') ? withQueryToken(rawUrl) : rawUrl;
+      const illId = extractIllustrationId(rawUrl);
+      const isRegen = Boolean(illId && regenBusyKey === `ill-${illId}`);
+      return (
+        <figure className="cw-figure">
+          <div className="cw-img-stage">
+            <img src={src} alt={alt} />
+            {illId && (
+              <button
+                type="button"
+                className="cw-img-regen-btn cw-press"
+                disabled={Boolean(regenBusyKey)}
+                onClick={() => onRegenIllustration(illId)}
+              >
+                {isRegen ? <Loader2 size={12} className="cw-spin" /> : <RefreshCw size={12} />}
+                {isRegen ? '重画中…' : '重画这张'}
+              </button>
+            )}
+          </div>
+          {alt && alt !== '正文配图' && <figcaption>{alt}</figcaption>}
         </figure>
       );
-      i++;
-      continue;
     }
-    if (line.startsWith('### ')) {
-      blocks.push(<h3 key={i}>{renderInlineMarkdown(line.slice(4))}</h3>);
-      i++;
-      continue;
+    if (b.kind === 'heading') {
+      if (t.startsWith('### ')) return <h3>{renderInlineMarkdown(t.slice(4))}</h3>;
+      if (t.startsWith('## ')) return <h2>{renderInlineMarkdown(t.slice(3))}</h2>;
+      return <h1>{renderInlineMarkdown(t.slice(2))}</h1>;
     }
-    if (line.startsWith('## ')) {
-      blocks.push(<h2 key={i}>{renderInlineMarkdown(line.slice(3))}</h2>);
-      i++;
-      continue;
+    if (b.kind === 'hr') {
+      return <hr className="cw-hr" />;
     }
-    if (line.startsWith('# ')) {
-      blocks.push(<h1 key={i}>{renderInlineMarkdown(line.slice(2))}</h1>);
-      i++;
-      continue;
+    if (b.kind === 'quote') {
+      const inner = b.raw
+        .split('\n')
+        .map((l) => l.trim().replace(/^>\s?/, ''))
+        .join('\n');
+      return <blockquote>{renderInlineMarkdown(inner)}</blockquote>;
     }
-    if (line.startsWith('> ')) {
-      blocks.push(<blockquote key={i}>{renderInlineMarkdown(line.slice(2))}</blockquote>);
-      i++;
-      continue;
-    }
-    if (line.startsWith('|') && i + 1 < lines.length && lines[i + 1].trim().startsWith('|')) {
-      const tableLines: string[] = [];
-      while (i < lines.length && lines[i].trim().startsWith('|')) {
-        tableLines.push(lines[i].trim());
-        i++;
-      }
-      const rows = tableLines
-        .filter((r) => !/^\|[\s:|-]+\|$/.test(r))
+    if (b.kind === 'table') {
+      const rows = b.raw
+        .split('\n')
+        .map((r) => r.trim())
+        .filter((r) => r && !/^\|[\s:|-]+\|$/.test(r))
         .map((r) =>
           r
             .slice(1, r.endsWith('|') ? -1 : undefined)
             .split('|')
             .map((c) => c.trim())
         );
-      if (rows.length > 0) {
-        blocks.push(
-          <div key={`t-${i}`} className="cw-table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  {rows[0].map((c, ci) => (
-                    <th key={ci}>{renderInlineMarkdown(c)}</th>
+      if (rows.length === 0) return null;
+      return (
+        <div className="cw-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                {rows[0].map((c, ci) => (
+                  <th key={ci}>{renderInlineMarkdown(c)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.slice(1).map((r, ri) => (
+                <tr key={ri}>
+                  {r.map((c, ci) => (
+                    <td key={ci}>{renderInlineMarkdown(c)}</td>
                   ))}
                 </tr>
-              </thead>
-              <tbody>
-                {rows.slice(1).map((r, ri) => (
-                  <tr key={ri}>
-                    {r.map((c, ci) => (
-                      <td key={ci}>{renderInlineMarkdown(c)}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    }
+    if (b.kind === 'list') {
+      const items = b.raw
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const ordered = /^\d+\.\s+/.test(items[0] ?? '');
+      const ListTag = ordered ? 'ol' : 'ul';
+      return (
+        <ListTag>
+          {items.map((it, idx) => (
+            <li key={idx}>
+              {renderInlineMarkdown(it.replace(ordered ? /^\d+\.\s+/ : /^[-*]\s+/, ''))}
+            </li>
+          ))}
+        </ListTag>
+      );
+    }
+    return <p>{renderInlineMarkdown(b.raw)}</p>;
+  };
+
+  return (
+    <article className="cw-article">
+      {blocks.map((b) => {
+        const editable = b.kind !== 'image' && b.kind !== 'hr';
+        const isSel = selectedBlockIndex === b.index;
+        const isFresh = justUpdatedBlockIndex === b.index;
+        return (
+          <div
+            key={`${b.index}-${b.kind}`}
+            className={`cw-block ${editable ? 'editable' : ''} ${isSel ? 'selected' : ''} ${isFresh ? 'fresh' : ''}`}
+          >
+            {editable && (
+              <button
+                type="button"
+                className="cw-block-edit-pill cw-press"
+                onClick={() => onSelectBlock(b)}
+                title="只修改这一段，其余段落原样保留"
+              >
+                <Pencil size={11} /> {isSel ? '修改中' : '改这段'}
+              </button>
+            )}
+            {renderBlockContent(b)}
           </div>
         );
-      }
-      continue;
-    }
-    if (/^[-*]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^[-*]\s+/, ''));
-        i++;
-      }
-      blocks.push(
-        <ul key={`ul-${i}`}>
-          {items.map((it, idx) => (
-            <li key={idx}>{renderInlineMarkdown(it)}</li>
-          ))}
-        </ul>
-      );
-      continue;
-    }
-    blocks.push(<p key={i}>{renderInlineMarkdown(line)}</p>);
-    i++;
-  }
-
-  return <article className="cw-article">{blocks}</article>;
+      })}
+    </article>
+  );
 }
 
 function getPipelineSteps(kind: string, status: string, hasArticle: boolean) {
@@ -252,11 +307,19 @@ interface Props {
   chatMsgs: SimpleChatMsg[];
   chatBusy: boolean;
   actionBusy: boolean;
+  revisionCount: number;
+  regenBusyKey: string | null;
+  coverRev: number;
   wechatPushError: string | null;
   onClearWechatError: () => void;
   onSelectRun: (id: string) => void;
   onNewChat: () => void;
   onSend: (text: string) => void;
+  onPatchBlock: (blockIndex: number, instruction: string) => Promise<boolean>;
+  onUndoArticle: () => void;
+  onRegenCover: (prompt?: string) => void;
+  onRegenIllustration: (imageId: string, prompt?: string) => void;
+  onRegenStudioImage: (imageId: string, prompt?: string) => void;
   onApproveDraft: () => Promise<boolean>;
   onCancel: (runId: string) => void;
   onRetry: (runId: string) => void;
@@ -271,11 +334,19 @@ export function ChatWorkbench({
   chatMsgs,
   chatBusy,
   actionBusy,
+  revisionCount,
+  regenBusyKey,
+  coverRev,
   wechatPushError,
   onClearWechatError,
   onSelectRun,
   onNewChat,
   onSend,
+  onPatchBlock,
+  onUndoArticle,
+  onRegenCover,
+  onRegenIllustration,
+  onRegenStudioImage,
   onApproveDraft,
   onCancel,
   onRetry,
@@ -286,7 +357,10 @@ export function ChatWorkbench({
   const [coverOk, setCoverOk] = useState(false);
   const [copiedRich, setCopiedRich] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [selectedBlock, setSelectedBlock] = useState<MarkdownBlock | null>(null);
+  const [justUpdatedBlockIdx, setJustUpdatedBlockIdx] = useState<number | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -294,6 +368,8 @@ export function ChatWorkbench({
 
   useEffect(() => {
     setReviewOpen(false);
+    setSelectedBlock(null);
+    setJustUpdatedBlockIdx(null);
   }, [activeRunId]);
 
   // Check whether the active article run has a cover image without flashing broken icons.
@@ -311,12 +387,22 @@ export function ChatWorkbench({
     return () => {
       alive = false;
     };
-  }, [trace?.run.id, trace?.run.article?.article_sha256, trace?.audits?.length]);
+  }, [trace?.run.id, trace?.run.article?.article_sha256, trace?.audits?.length, coverRev]);
 
-  const submit = (preset?: string) => {
+  const submit = async (preset?: string) => {
     const text = (preset ?? input).trim();
     if (!text || chatBusy) return;
     setInput('');
+    if (selectedBlock && !preset) {
+      const targetIdx = selectedBlock.index;
+      const ok = await onPatchBlock(targetIdx, text);
+      if (ok) {
+        setSelectedBlock(null);
+        setJustUpdatedBlockIdx(targetIdx);
+        window.setTimeout(() => setJustUpdatedBlockIdx(null), 2600);
+      }
+      return;
+    }
     onSend(text);
   };
 
@@ -579,26 +665,48 @@ export function ChatWorkbench({
           </div>
 
           <div className="cw-composer-wrap">
-            <div className="cw-composer">
+            {selectedBlock && (
+              <div className="cw-target-chip">
+                <Pencil size={12} color="#1D4ED8" />
+                <span>
+                  正在局部修改第 <strong className="tabular">{selectedBlock.index + 1}</strong> 段：「
+                  {selectedBlock.raw.replace(/\s+/g, ' ').slice(0, 26)}
+                  {selectedBlock.raw.length > 26 ? '…' : ''}」
+                </span>
+                <button
+                  type="button"
+                  aria-label="取消局部修改"
+                  onClick={() => setSelectedBlock(null)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            )}
+            <div className={`cw-composer ${selectedBlock ? 'targeting' : ''}`}>
               <textarea
+                ref={composerRef}
                 rows={2}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
-                    submit();
+                    void submit();
                   }
                 }}
-                placeholder="说一句话就行：写篇文章、配张封面、把标题改轻松点、做套小红书，或说「停一下」…"
+                placeholder={
+                  selectedBlock
+                    ? '告诉我这段想怎么改（例如：改得更口语锐利一点 / 精简成两句话），其余段落完全不动…'
+                    : '说一句话就行：写篇文章、配张封面、把标题改轻松点、做套小红书，或说「停一下」…'
+                }
               />
               <button
                 type="button"
                 className="btn-blue cw-send-btn cw-press"
                 disabled={chatBusy || !input.trim()}
-                onClick={() => submit()}
+                onClick={() => void submit()}
               >
-                <Send size={14} /> 发送
+                <Send size={14} /> {selectedBlock ? '仅改这段' : '发送'}
               </button>
             </div>
           </div>
@@ -634,6 +742,17 @@ export function ChatWorkbench({
                 <div className="cw-preview-actions">
                   {kind === 'intel_article' && run.article && (
                     <>
+                      {revisionCount > 0 && !busyNow && (
+                        <button
+                          type="button"
+                          className="tool-btn cw-press"
+                          disabled={actionBusy}
+                          onClick={onUndoArticle}
+                          title={`可撤回最近 ${revisionCount} 次改动`}
+                        >
+                          <Undo2 size={13} /> 撤回上一版
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn-blue cw-press"
@@ -852,13 +971,42 @@ export function ChatWorkbench({
                         </div>
                       )}
                       {coverOk && (
-                        <img
-                          className="cw-cover-img"
-                          src={withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`)}
-                          alt="文章封面"
-                        />
+                        <div className="cw-img-stage cw-cover-stage">
+                          <img
+                            className="cw-cover-img"
+                            src={`${withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`)}${
+                              withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`).includes('?')
+                                ? '&'
+                                : '?'
+                            }v=${coverRev}`}
+                            alt="文章封面"
+                          />
+                          <button
+                            type="button"
+                            className="cw-img-regen-btn cw-press"
+                            disabled={Boolean(regenBusyKey)}
+                            onClick={() => onRegenCover()}
+                          >
+                            {regenBusyKey === 'cover' ? (
+                              <Loader2 size={12} className="cw-spin" />
+                            ) : (
+                              <RefreshCw size={12} />
+                            )}
+                            {regenBusyKey === 'cover' ? '重画封面中…' : '重画封面'}
+                          </button>
+                        </div>
                       )}
-                      <ArticlePreview markdown={run.article.markdown} />
+                      <ArticlePreview
+                        markdown={run.article.markdown}
+                        selectedBlockIndex={selectedBlock?.index ?? null}
+                        justUpdatedBlockIndex={justUpdatedBlockIdx}
+                        regenBusyKey={regenBusyKey}
+                        onSelectBlock={(blk) => {
+                          setSelectedBlock((cur) => (cur?.index === blk.index ? null : blk));
+                          window.setTimeout(() => composerRef.current?.focus(), 40);
+                        }}
+                        onRegenIllustration={(illId) => onRegenIllustration(illId)}
+                      />
 
                       {/* Honest lightweight usage summary */}
                       {totalTokens > 0 && (
@@ -906,6 +1054,7 @@ export function ChatWorkbench({
                       <div className={`cw-img-grid ${kind === 'xhs_card' ? 'portrait' : ''}`}>
                         {studioImages.map((img) => {
                           const src = withQueryToken(img.preview_url);
+                          const isRegen = regenBusyKey === `studio-${img.image_id}`;
                           return (
                             <div key={img.image_id} className="cw-img-card">
                               <a href={src} target="_blank" rel="noreferrer">
@@ -913,14 +1062,29 @@ export function ChatWorkbench({
                               </a>
                               <div className="cw-img-foot">
                                 <span>{img.caption || `第 ${img.index} 张`}</span>
-                                <a
-                                  href={src}
-                                  download={`${kind === 'xhs_card' ? 'xhs' : 'img'}-${img.index}.${
-                                    img.content_type.split('/')[1] || 'png'
-                                  }`}
-                                >
-                                  <Download size={13} /> 下载
-                                </a>
+                                <div className="cw-img-foot-actions">
+                                  <button
+                                    type="button"
+                                    className="cw-mini-link cw-press"
+                                    disabled={Boolean(regenBusyKey)}
+                                    onClick={() => onRegenStudioImage(img.image_id)}
+                                  >
+                                    {isRegen ? (
+                                      <Loader2 size={12} className="cw-spin" />
+                                    ) : (
+                                      <RefreshCw size={12} />
+                                    )}
+                                    {isRegen ? '重画中' : '重画'}
+                                  </button>
+                                  <a
+                                    href={src}
+                                    download={`${kind === 'xhs_card' ? 'xhs' : 'img'}-${img.index}.${
+                                      img.content_type.split('/')[1] || 'png'
+                                    }`}
+                                  >
+                                    <Download size={13} /> 下载
+                                  </a>
+                                </div>
                               </div>
                             </div>
                           );
@@ -973,7 +1137,11 @@ export function ChatWorkbench({
               {coverOk && (
                 <img
                   className="cw-review-cover"
-                  src={withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`)}
+                  src={`${withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`)}${
+                    withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`).includes('?')
+                      ? '&'
+                      : '?'
+                  }v=${coverRev}`}
                   alt="即将上传的封面预览"
                 />
               )}

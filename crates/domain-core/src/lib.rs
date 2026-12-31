@@ -761,6 +761,197 @@ mod tests {
         let last_sec = insert_markdown_image_after_section(md, Some(2), "![图3](http://x/3)");
         assert!(last_sec.trim_end().ends_with("![图3](http://x/3)"));
     }
+
+    #[test]
+    fn splits_markdown_blocks_and_replaces_target_preserving_other_bytes() {
+        let md = "# 主标题\n\n第一段文字保留原样。\n\n## 小节一\n\n> 引用段落\n> 第二行引用\n\n```rust\nfn main() {\n    // 代码块内空行不拆块\n\n    println!(\"ok\");\n}\n```\n\n第二段需要微调。\n\n![配图](http://127.0.0.1:8088/api/v1/runs/1/illustrations/2)\n";
+        let blocks = split_markdown_blocks(md);
+        assert_eq!(blocks.len(), 7);
+        assert_eq!(blocks[0].kind, "heading");
+        assert_eq!(blocks[1].kind, "paragraph");
+        assert_eq!(blocks[2].kind, "heading");
+        assert_eq!(blocks[3].kind, "quote");
+        assert_eq!(blocks[4].kind, "code");
+        assert_eq!(blocks[5].kind, "paragraph");
+        assert_eq!(blocks[6].kind, "image");
+
+        let patched = replace_markdown_block(md, 5, "第二段已精准改写得更口语。").expect("patch block 5");
+        assert!(patched.contains("第二段已精准改写得更口语。"));
+        assert!(!patched.contains("第二段需要微调。"));
+        // Untouched prefix & suffix must be byte-for-byte identical.
+        assert_eq!(&patched[..blocks[5].byte_start], &md[..blocks[5].byte_start]);
+        assert!(patched.ends_with(&md[blocks[5].byte_end..]));
+        assert!(replace_markdown_block(md, 99, "nope").is_err());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MarkdownBlock {
+    pub index: usize,
+    pub kind: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub raw: String,
+}
+
+fn is_ordered_list_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' '
+}
+
+fn is_unordered_list_line(trimmed: &str) -> bool {
+    trimmed.starts_with("- ") || trimmed.starts_with("* ")
+}
+
+fn is_image_line(trimmed: &str) -> bool {
+    trimmed.starts_with("![") && trimmed.contains("](") && trimmed.ends_with(')')
+}
+
+fn is_hr_line(trimmed: &str) -> bool {
+    (trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'-'))
+        || (trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'*'))
+}
+
+fn is_special_block_start(lines: &[(usize, usize, &str)], idx: usize) -> bool {
+    let t = lines[idx].2.trim();
+    t.is_empty()
+        || t.starts_with("```")
+        || is_image_line(t)
+        || t.starts_with("# ")
+        || t.starts_with("## ")
+        || t.starts_with("### ")
+        || is_hr_line(t)
+        || t.starts_with("> ")
+        || is_unordered_list_line(t)
+        || is_ordered_list_line(t)
+        || (t.starts_with('|') && idx + 1 < lines.len() && lines[idx + 1].2.trim().starts_with('|'))
+}
+
+/// Splits Markdown into structural blocks with exact byte spans so surgical edits
+/// preserve every untouched block byte-for-byte.
+pub fn split_markdown_blocks(markdown: &str) -> Vec<MarkdownBlock> {
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut pos = 0usize;
+    for chunk in markdown.split_inclusive('\n') {
+        let len = chunk.len();
+        let trimmed_nl = chunk.trim_end_matches(&['\r', '\n'][..]);
+        lines.push((pos, pos + trimmed_nl.len(), trimmed_nl));
+        pos += len;
+    }
+    if pos < markdown.len() {
+        let tail = &markdown[pos..];
+        lines.push((pos, markdown.len(), tail));
+    }
+
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (start, end, line_str) = lines[i];
+        let t = line_str.trim();
+        if t.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        let (kind, block_end) = if t.starts_with("```") {
+            i += 1;
+            while i < lines.len() && !lines[i].2.trim().starts_with("```") {
+                i += 1;
+            }
+            let b_end = if i < lines.len() {
+                let e = lines[i].1;
+                i += 1;
+                e
+            } else {
+                lines.last().map(|l| l.1).unwrap_or(end)
+            };
+            ("code", b_end)
+        } else if is_image_line(t) {
+            i += 1;
+            ("image", end)
+        } else if t.starts_with("# ") || t.starts_with("## ") || t.starts_with("### ") {
+            i += 1;
+            ("heading", end)
+        } else if is_hr_line(t) {
+            i += 1;
+            ("hr", end)
+        } else if t.starts_with("> ") {
+            let mut b_end = end;
+            i += 1;
+            while i < lines.len() && lines[i].2.trim().starts_with("> ") {
+                b_end = lines[i].1;
+                i += 1;
+            }
+            ("quote", b_end)
+        } else if t.starts_with('|') && i + 1 < lines.len() && lines[i + 1].2.trim().starts_with('|') {
+            let mut b_end = end;
+            i += 1;
+            while i < lines.len() && lines[i].2.trim().starts_with('|') {
+                b_end = lines[i].1;
+                i += 1;
+            }
+            ("table", b_end)
+        } else if is_unordered_list_line(t) {
+            let mut b_end = end;
+            i += 1;
+            while i < lines.len() && is_unordered_list_line(lines[i].2.trim()) {
+                b_end = lines[i].1;
+                i += 1;
+            }
+            ("list", b_end)
+        } else if is_ordered_list_line(t) {
+            let mut b_end = end;
+            i += 1;
+            while i < lines.len() && is_ordered_list_line(lines[i].2.trim()) {
+                b_end = lines[i].1;
+                i += 1;
+            }
+            ("list", b_end)
+        } else {
+            let mut b_end = end;
+            i += 1;
+            while i < lines.len() && !is_special_block_start(&lines, i) {
+                b_end = lines[i].1;
+                i += 1;
+            }
+            ("paragraph", b_end)
+        };
+
+        let index = blocks.len();
+        blocks.push(MarkdownBlock {
+            index,
+            kind: kind.into(),
+            byte_start: start,
+            byte_end: block_end,
+            raw: markdown[start..block_end].to_string(),
+        });
+    }
+    blocks
+}
+
+/// Replaces only the target block at `block_index`, keeping every byte outside it untouched.
+pub fn replace_markdown_block(
+    markdown: &str,
+    block_index: usize,
+    replacement: &str,
+) -> Result<String, String> {
+    let blocks = split_markdown_blocks(markdown);
+    let target = blocks
+        .get(block_index)
+        .ok_or_else(|| format!("段落索引 {block_index} 超出范围（共 {} 个块）", blocks.len()))?;
+    let rep = replacement.trim();
+    if rep.is_empty() {
+        return Err("替换内容不能为空".into());
+    }
+    let mut out = String::with_capacity(markdown.len() + rep.len());
+    out.push_str(&markdown[..target.byte_start]);
+    out.push_str(rep);
+    out.push_str(&markdown[target.byte_end..]);
+    Ok(out)
 }
 
 /// Inserts a Markdown image block right after the 0-based `## ` heading section

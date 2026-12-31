@@ -201,6 +201,10 @@ export default function App() {
   const [chatExecTools, setChatExecTools] = useState(true);
   const [chatBusy, setChatBusy] = useState(false);
   const [wechatPushError, setWechatPushError] = useState<string | null>(null);
+  const [revisionCount, setRevisionCount] = useState(0);
+  const [regenBusyKey, setRegenBusyKey] = useState<string | null>(null);
+  const [coverRev, setCoverRev] = useState(0);
+  const skipMsgHydrateRunRef = useRef<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authTokenInput, setAuthTokenInput] = useState(() => getGatewayToken());
 
@@ -276,10 +280,60 @@ export default function App() {
     }
   }, []);
 
+  const fetchRunRevisions = useCallback(async (runId: string) => {
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/article/revisions`);
+      if (res.ok) {
+        const d = await res.json();
+        setRevisionCount(Number(d.count ?? 0));
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const fetchRunMessages = useCallback(async (runId: string) => {
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/messages`);
+      if (!res.ok) return;
+      const d = await res.json();
+      if (!Array.isArray(d.messages)) return;
+      const hydrated: ChatMsg[] = d.messages.map(
+        (m: {
+          id: string;
+          role: 'user' | 'assistant';
+          content: string;
+          meta?: {
+            tools?: { tool: string; ok: boolean; summary: string }[];
+            approval_run_id?: string | null;
+          };
+        }) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          tools: Array.isArray(m.meta?.tools) ? m.meta!.tools : undefined,
+          approvalRunId: m.meta?.approval_run_id ?? null,
+        })
+      );
+      setChatMsgs(hydrated);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   useEffect(() => {
-    if (!activeRunId) return;
+    if (!activeRunId) {
+      setRevisionCount(0);
+      return;
+    }
     void fetchTrace(activeRunId);
-  }, [activeRunId, fetchTrace]);
+    void fetchRunRevisions(activeRunId);
+    if (skipMsgHydrateRunRef.current === activeRunId) {
+      skipMsgHydrateRunRef.current = null;
+    } else {
+      void fetchRunMessages(activeRunId);
+    }
+  }, [activeRunId, fetchTrace, fetchRunRevisions, fetchRunMessages]);
 
   // Real WebSocket push from PG18 (single persistent socket, race-free)
   useEffect(() => {
@@ -872,6 +926,120 @@ export default function App() {
     }
   };
 
+  const handlePatchBlock = async (blockIndex: number, instruction: string): Promise<boolean> => {
+    if (!activeRunId || busy || chatBusy) return false;
+    setChatBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(activeRunId)}/article/patch-block`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ block_index: blockIndex, instruction, record_in_chat: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setRevisionCount(Number(data.revision_count ?? revisionCount + 1));
+      setNotice(data.summary || `已精准修改第 ${blockIndex + 1} 段`);
+      await Promise.all([fetchTrace(activeRunId), fetchRunMessages(activeRunId), fetchOverview()]);
+      return true;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '局部修改失败');
+      return false;
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
+  const handleUndoArticle = async () => {
+    if (!activeRunId || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(activeRunId)}/article/undo`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setRevisionCount(Number(data.remaining_revisions ?? 0));
+      setNotice(data.summary || '已撤回至上一版本');
+      await Promise.all([fetchTrace(activeRunId), fetchOverview()]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '撤回失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRegenCover = async (customPrompt?: string) => {
+    if (!activeRunId || regenBusyKey) return;
+    setRegenBusyKey('cover');
+    setError(null);
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(activeRunId)}/cover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: customPrompt?.trim() || undefined }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setCoverRev((v) => v + 1);
+      setNotice('已重新生成封面图');
+      await fetchTrace(activeRunId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '重画封面失败');
+    } finally {
+      setRegenBusyKey(null);
+    }
+  };
+
+  const handleRegenIllustration = async (imageId: string, customPrompt?: string) => {
+    if (!activeRunId || regenBusyKey) return;
+    setRegenBusyKey(`ill-${imageId}`);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/runs/${encodeURIComponent(activeRunId)}/illustrations/${encodeURIComponent(imageId)}/regenerate`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: customPrompt?.trim() || undefined }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setNotice('已原地重画这张正文配图（可一键撤回）');
+      await Promise.all([fetchTrace(activeRunId), fetchRunRevisions(activeRunId)]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '重画配图失败');
+    } finally {
+      setRegenBusyKey(null);
+    }
+  };
+
+  const handleRegenStudioImage = async (imageId: string, customPrompt?: string) => {
+    if (!activeRunId || regenBusyKey) return;
+    setRegenBusyKey(`studio-${imageId}`);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/runs/${encodeURIComponent(activeRunId)}/studio-images/${encodeURIComponent(imageId)}/regenerate`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: customPrompt?.trim() || undefined }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setNotice('已原地重画这张图片，其余图片保持不变');
+      await fetchTrace(activeRunId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '重画图片失败');
+    } finally {
+      setRegenBusyKey(null);
+    }
+  };
+
   const handleCancelRun = async (runId?: string) => {
     const targetId = runId || activeRunId;
     if (!targetId || busy) return;
@@ -992,11 +1160,16 @@ export default function App() {
             );
             if (obj.ok && obj.result?.run_id && ['intel_start_article', 'intel_start_image_batch', 'intel_start_xhs_card', 'intel_fork_run', 'intel_retry_run'].includes(obj.tool)) {
               clearedForNewChatRef.current = false;
-              setActiveRunId(String(obj.result.run_id));
+              const newId = String(obj.result.run_id);
+              skipMsgHydrateRunRef.current = newId;
+              setActiveRunId(newId);
             }
             if (obj.ok) {
               void fetchOverview();
-              if (activeRunId) void fetchTrace(activeRunId);
+              if (activeRunId) {
+                void fetchTrace(activeRunId);
+                void fetchRunRevisions(activeRunId);
+              }
             }
           }
           if (ev === 'approval_link') {
@@ -1094,6 +1267,9 @@ export default function App() {
           }))}
           chatBusy={chatBusy}
           actionBusy={busy}
+          revisionCount={revisionCount}
+          regenBusyKey={regenBusyKey}
+          coverRev={coverRev}
           wechatPushError={wechatPushError}
           onClearWechatError={() => setWechatPushError(null)}
           onSelectRun={(id) => {
@@ -1107,8 +1283,14 @@ export default function App() {
             setChatMsgs([]);
             setActiveRunId(null);
             setTrace(null);
+            setRevisionCount(0);
           }}
           onSend={(text) => void handleChat(text)}
+          onPatchBlock={handlePatchBlock}
+          onUndoArticle={() => void handleUndoArticle()}
+          onRegenCover={(prompt) => void handleRegenCover(prompt)}
+          onRegenIllustration={(imageId, prompt) => void handleRegenIllustration(imageId, prompt)}
+          onRegenStudioImage={(imageId, prompt) => void handleRegenStudioImage(imageId, prompt)}
           onApproveDraft={() => handleApprove(true)}
           onCancel={(rid) => void handleCancelRun(rid)}
           onRetry={(rid) => void handleRetryRun(rid)}
