@@ -406,10 +406,14 @@ export function ChatWorkbench({
     onSend(text);
   };
 
-  const run = trace?.run;
-  const kind = run?.workflow_kind ?? 'intel_article';
-  const busyNow = isBusyStatus(run?.status);
-  const failed = run?.status === 'failed' || run?.status === 'interrupted';
+  const alignedTrace = trace && (!activeRunId || trace.run.id === activeRunId) ? trace : null;
+  const fallbackSummary = activeRunId ? runs.find((r) => r.id === activeRunId) ?? null : null;
+  const run = alignedTrace?.run;
+  const displayStatus = run?.status ?? fallbackSummary?.status;
+  const displayObjective = run?.objective ?? fallbackSummary?.objective ?? '';
+  const kind = run?.workflow_kind ?? fallbackSummary?.workflow_kind ?? 'intel_article';
+  const busyNow = isBusyStatus(displayStatus);
+  const failed = displayStatus === 'failed' || displayStatus === 'interrupted';
   const artJson = run?.artifact_json as
     | {
         title?: string;
@@ -435,7 +439,7 @@ export function ChatWorkbench({
   );
 
   const latestVerify = useMemo(() => {
-    const audit = pickLatestAuditByAction(trace?.audits, 'verify_review_completed');
+    const audit = pickLatestAuditByAction(alignedTrace?.audits, 'verify_review_completed');
     if (!audit?.payload) return null;
     const p = audit.payload as {
       verdict?: string;
@@ -444,7 +448,7 @@ export function ChatWorkbench({
       issues?: { type?: string; excerpt?: string; reason?: string }[];
     };
     return p;
-  }, [trace?.audits]);
+  }, [alignedTrace?.audits]);
 
   const wechatDiag = useMemo(
     () => (wechatPushError ? diagnoseWeChatError(wechatPushError) : null),
@@ -452,9 +456,9 @@ export function ChatWorkbench({
   );
 
   const discoveredSources = useMemo(() => {
-    if (!trace) return [];
-    if (trace.documents.length > 0) {
-      return trace.documents.slice(0, 6).map((d) => ({
+    if (!alignedTrace) return [];
+    if (alignedTrace.documents.length > 0) {
+      return alignedTrace.documents.slice(0, 6).map((d) => ({
         id: d.id,
         title: d.title || d.canonical_url,
         url: d.canonical_url,
@@ -467,7 +471,7 @@ export function ChatWorkbench({
         })(),
       }));
     }
-    return trace.snapshots.slice(0, 6).map((s) => ({
+    return alignedTrace.snapshots.slice(0, 6).map((s) => ({
       id: s.id,
       title: s.canonical_url,
       url: s.canonical_url,
@@ -479,7 +483,7 @@ export function ChatWorkbench({
         }
       })(),
     }));
-  }, [trace]);
+  }, [alignedTrace]);
 
   const handleCopyWeChatRich = async () => {
     if (!run?.article) return;
@@ -549,7 +553,7 @@ export function ChatWorkbench({
   };
 
   const totalArticleImages = (coverOk ? 1 : 0) + (compiledArticle?.localImages.length ?? 0);
-  const progressSteps = run ? getPipelineSteps(kind, run.status, Boolean(run.article)) : [];
+  const progressSteps = displayStatus ? getPipelineSteps(kind, displayStatus, Boolean(run?.article)) : [];
   const totalTokens = (run?.usage.input_tokens ?? 0) + (run?.usage.output_tokens ?? 0);
 
   return (
@@ -628,14 +632,15 @@ export function ChatWorkbench({
                     </div>
                   )}
                   <div className="cw-bubble-text">
-                    {m.content ||
-                      (chatBusy && m.role === 'assistant' ? (
-                        <span className="cw-thinking">
-                          <Loader2 size={14} className="cw-spin" /> 正在处理…
-                        </span>
-                      ) : (
-                        ''
-                      ))}
+                    {m.content
+                      ? renderInlineMarkdown(m.content)
+                      : chatBusy && m.role === 'assistant'
+                        ? (
+                          <span className="cw-thinking">
+                            <Loader2 size={14} className="cw-spin" /> 正在处理…
+                          </span>
+                        )
+                        : ''}
                   </div>
                   {m.showSendDraft && (
                     <div className="cw-inline-cta-row">
@@ -715,10 +720,61 @@ export function ChatWorkbench({
         {/* Right: Clean Artifact Preview */}
         <section className="cw-preview-col" aria-label="成品预览">
           {!run ? (
-            <div className="cw-empty-preview">
-              <ImageIcon size={28} strokeWidth={1.5} />
-              <p>在左边说说你想做什么，过程和成品都会实时呈现在这里</p>
-            </div>
+            !fallbackSummary ? (
+              <div className="cw-empty-preview">
+                <ImageIcon size={28} strokeWidth={1.5} />
+                <p>在左边说说你想做什么，过程和成品都会实时呈现在这里</p>
+              </div>
+            ) : (
+              <div className="cw-preview-card">
+                <div className="cw-preview-head">
+                  <div className="cw-head-status">
+                    <span className={`cw-status ${failed ? 'err' : busyNow ? 'busy' : 'ok'}`}>
+                      {busyNow && <Loader2 size={12} className="cw-spin" />}
+                      {STATUS_ZH[fallbackSummary.status] ?? fallbackSummary.status}
+                    </span>
+                    {busyNow && (
+                      <button
+                        type="button"
+                        className="cw-stop-btn cw-press"
+                        disabled={actionBusy}
+                        onClick={() => onCancel(fallbackSummary.id)}
+                      >
+                        <Square size={11} fill="currentColor" /> 停止任务
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="cw-preview-scroll">
+                  <div className="cw-live-card">
+                    <div className="cw-live-head">
+                      <div>
+                        <h3>{STATUS_ZH[fallbackSummary.status] ?? '正在同步进度…'}</h3>
+                        <p>主题：{displayObjective}</p>
+                      </div>
+                    </div>
+                    {progressSteps.length > 0 && (
+                      <div className="cw-step-rail">
+                        {progressSteps.map((s, idx) => (
+                          <div key={s.label} className={`cw-step-item ${s.state}`}>
+                            <span className="cw-step-dot">
+                              {s.state === 'done' ? (
+                                <Check size={11} />
+                              ) : s.state === 'active' ? (
+                                <Loader2 size={11} className="cw-spin" />
+                              ) : (
+                                <span className="tabular">{idx + 1}</span>
+                              )}
+                            </span>
+                            <span>{s.label}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )
           ) : (
             <div className="cw-preview-card">
               <div className="cw-preview-head">
@@ -923,14 +979,14 @@ export function ChatWorkbench({
                       ))}
                     </div>
 
-                    {kind === 'intel_article' && (discoveredSources.length > 0 || (trace?.counts.verified_claims ?? 0) > 0) && (
+                    {kind === 'intel_article' && (discoveredSources.length > 0 || (alignedTrace?.counts.verified_claims ?? 0) > 0) && (
                       <div className="cw-sources-box">
                         <div className="cw-sources-head tabular">
                           <span>已查到的参考资料</span>
                           <span>
-                            {trace?.counts.snapshots ?? discoveredSources.length} 篇网页
-                            {(trace?.counts.verified_claims ?? 0) > 0
-                              ? ` · 已核对 ${trace!.counts.verified_claims} 条依据`
+                            {alignedTrace?.counts.snapshots ?? discoveredSources.length} 篇网页
+                            {(alignedTrace?.counts.verified_claims ?? 0) > 0
+                              ? ` · 已核对 ${alignedTrace!.counts.verified_claims} 条依据`
                               : ''}
                           </span>
                         </div>
@@ -948,9 +1004,9 @@ export function ChatWorkbench({
                       </div>
                     )}
 
-                    {trace && trace.checkpoints.length > 0 && (
+                    {alignedTrace && alignedTrace.checkpoints.length > 0 && (
                       <div className="cw-live-log">
-                        {trace.checkpoints.slice(-3).map((cp) => (
+                        {alignedTrace.checkpoints.slice(-3).map((cp) => (
                           <div key={cp.id} className="cw-live-log-row">
                             <CheckCircle2 size={12} color="#16A34A" />
                             <span>{cp.summary}</span>

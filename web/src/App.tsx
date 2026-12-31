@@ -274,7 +274,11 @@ export default function App() {
   const fetchTrace = useCallback(async (runId: string) => {
     try {
       const res = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/trace`);
-      if (res.ok) setTrace(await res.json());
+      if (!res.ok) return;
+      const data: RunTraceData = await res.json();
+      if (activeRunIdRef.current === runId) {
+        setTrace(data);
+      }
     } catch {
       /* ignore transient */
     }
@@ -283,8 +287,9 @@ export default function App() {
   const fetchRunRevisions = useCallback(async (runId: string) => {
     try {
       const res = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/article/revisions`);
-      if (res.ok) {
-        const d = await res.json();
+      if (!res.ok) return;
+      const d = await res.json();
+      if (activeRunIdRef.current === runId) {
         setRevisionCount(Number(d.count ?? 0));
       }
     } catch {
@@ -297,7 +302,7 @@ export default function App() {
       const res = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/messages`);
       if (!res.ok) return;
       const d = await res.json();
-      if (!Array.isArray(d.messages)) return;
+      if (activeRunIdRef.current !== runId || !Array.isArray(d.messages)) return;
       const hydrated: ChatMsg[] = d.messages.map(
         (m: {
           id: string;
@@ -323,9 +328,12 @@ export default function App() {
 
   useEffect(() => {
     if (!activeRunId) {
+      setTrace(null);
       setRevisionCount(0);
       return;
     }
+    activeRunIdRef.current = activeRunId;
+    setTrace((prev) => (prev?.run.id === activeRunId ? prev : null));
     void fetchTrace(activeRunId);
     void fetchRunRevisions(activeRunId);
     if (skipMsgHydrateRunRef.current === activeRunId) {
@@ -382,7 +390,10 @@ export default function App() {
   // Auto-refresh trace gently while any pipeline stage or NATS consumer is active
   useEffect(() => {
     if (!activeRunId) return;
-    const rawS = trace?.nats?.streams?.find((s) => s.name === 'STREAM_RAW');
+    const matchedSummary = runs.find((r) => r.id === activeRunId);
+    const traceMatches = trace?.run.id === activeRunId;
+    const effectiveStatus = traceMatches ? trace?.run.status : matchedSummary?.status;
+    const rawS = traceMatches ? trace?.nats?.streams?.find((s) => s.name === 'STREAM_RAW') : undefined;
     const con = rawS?.consumers?.[0];
     const natsBusy = (con?.num_pending ?? 0) > 0 || (con?.num_ack_pending ?? 0) > 0;
     const runBusy = [
@@ -394,13 +405,13 @@ export default function App() {
       'expanding_prompt',
       'planning_cards',
       'generating_images',
-    ].includes(trace?.run.status ?? '');
-    if (!natsBusy && !runBusy) return;
+    ].includes(effectiveStatus ?? '');
+    if (!natsBusy && !runBusy && traceMatches) return;
     const t = window.setTimeout(() => {
       void fetchTrace(activeRunId);
-    }, 2200);
+    }, 2000);
     return () => window.clearTimeout(t);
-  }, [activeRunId, trace, fetchTrace]);
+  }, [activeRunId, trace, runs, fetchTrace]);
 
   // SSE subscription for selected run
   useEffect(() => {
@@ -1099,6 +1110,7 @@ export default function App() {
     const text = (preset ?? chatInput).trim();
     if (!text || chatBusy) return;
     const aid = `a_${Date.now()}`;
+    let currentRunId = activeRunId;
     const hist = chatMsgs.slice(-8).map((m) => ({ role: m.role, content: m.content }));
     setChatMsgs((p) => [...p, { id: `u_${Date.now()}`, role: 'user', content: text }, { id: aid, role: 'assistant', content: '' }]);
     setChatInput('');
@@ -1161,14 +1173,18 @@ export default function App() {
             if (obj.ok && obj.result?.run_id && ['intel_start_article', 'intel_start_image_batch', 'intel_start_xhs_card', 'intel_fork_run', 'intel_retry_run'].includes(obj.tool)) {
               clearedForNewChatRef.current = false;
               const newId = String(obj.result.run_id);
+              currentRunId = newId;
+              activeRunIdRef.current = newId;
               skipMsgHydrateRunRef.current = newId;
+              setTrace(null);
+              setRevisionCount(0);
               setActiveRunId(newId);
             }
             if (obj.ok) {
               void fetchOverview();
-              if (activeRunId) {
-                void fetchTrace(activeRunId);
-                void fetchRunRevisions(activeRunId);
+              if (currentRunId) {
+                void fetchTrace(currentRunId);
+                void fetchRunRevisions(currentRunId);
               }
             }
           }
