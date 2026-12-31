@@ -60,6 +60,30 @@ fn strip_outer_markdown_fences(raw: &str) -> String {
     t.to_string()
 }
 
+pub fn is_image_insert_instruction(instruction: &str) -> bool {
+    let s = instruction.trim().to_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    if ["删", "去掉", "移除", "不要图", "不用图", "取消图", "remove", "delete"]
+        .iter()
+        .any(|kw| s.contains(kw))
+    {
+        return false;
+    }
+    let has_img_noun = [
+        "配图", "插图", "示意图", "概念图", "流程图", "架构图", "一张图", "个图", "张图", "图片", "图解", "illustration", "image",
+    ]
+    .iter()
+    .any(|kw| s.contains(kw));
+    let has_add_verb = [
+        "加", "增", "添", "插", "配一", "配张", "配个", "画", "生", "补", "来", "做", "放", "add", "insert", "generate",
+    ]
+    .iter()
+    .any(|kw| s.contains(kw));
+    has_img_noun && has_add_verb
+}
+
 pub async fn get_run_messages(
     State(st): State<GatewayState>,
     Path(run_id): Path<Uuid>,
@@ -144,6 +168,161 @@ pub async fn apply_block_patch(
         return Err((StatusCode::BAD_REQUEST, "请说明想怎么修改这一段".into()));
     }
 
+    // If user clicked "改这段" and asked to add/generate an illustration, invoke the real ImageGenPort
+    // and insert the generated illustration right below the target paragraph (preserving original text!).
+    if direct_replacement.map(str::trim).unwrap_or("").is_empty() && is_image_insert_instruction(instr) {
+        if !st.router.has_ready_provider(ModelRole::Image).await {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "未配置可用生图服务，请先在设置中配置配图模型后再添加配图".into(),
+            ));
+        }
+        let Some(seaweed) = &st.seaweed else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "未配置 SEAWEEDFS_S3_URL，无法保存配图".into(),
+            ));
+        };
+        let snippet: String = target.raw.replace('\n', " ").chars().take(180).collect();
+        let img_prompt = format!(
+            "极简现代信息概念插画，清晰呈现段落核心意象：「{}」。用户补充要求：{}。构图清爽留白，柔和高级色调，无任何文字、无字母、无水印",
+            snippet, instr
+        );
+        let img = st
+            .router
+            .generate(ImageGenRequest {
+                prompt: img_prompt,
+                size: "1024x576".into(),
+                style_hint: None,
+            })
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("生成正文配图失败：{e}")))?;
+
+        let ct = detect_image_ct(&img.bytes);
+        let image_id = Uuid::now_v7();
+        let key = format!("{}/illustrations/{run_id}/{image_id}", run.tenant_id);
+        seaweed
+            .put_raw_object(&key, ct, &img.bytes)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("保存配图失败：{e}")))?;
+
+        let policy = st.router.policy().await;
+        let base_url = policy.public_base_url.unwrap_or_else(|| {
+            let bind_addr = std::env::var("GATEWAY_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8088".into());
+            format!("http://{bind_addr}")
+        });
+        let img_url = format!("{base_url}/api/v1/runs/{run_id}/illustrations/{image_id}");
+        let alt: String = target
+            .raw
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(16)
+            .collect();
+        let md_img = format!("![{}配图]({})", if alt.is_empty() { "正文" } else { alt.as_str() }, img_url);
+        let combined_block = format!("{}\n\n{}", target.raw.trim_end(), md_img);
+        let patched_md = replace_markdown_block(&prev_article.markdown, block_index, &combined_block)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+        let _ = st
+            .pg
+            .push_article_revision(
+                run.tenant_id,
+                run.id,
+                &prev_article.title,
+                &prev_article.markdown,
+                &prev_article.article_sha256,
+                &format!("第 {} 段后插入配图", block_index + 1),
+            )
+            .await;
+
+        let new_hash = sha256_hex(patched_md.as_bytes());
+        run.usage.tool_calls_used += 1;
+        run.usage.cost_usd += img.estimated_cost_usd;
+        run.article = Some(ArticleDraft {
+            id: prev_article.id,
+            run_id: run.id,
+            topic_id: run.topic_id,
+            title: prev_article.title.clone(),
+            markdown: patched_md,
+            article_sha256: new_hash.clone(),
+            valid_citations: prev_article.valid_citations.clone(),
+            invalid_citations: prev_article.invalid_citations.clone(),
+            citation_coverage: prev_article.citation_coverage,
+            created_at: Utc::now(),
+        });
+        run.status = "awaiting_human_approval".into();
+        run.updated_at = Utc::now();
+        st.pg
+            .upsert_run(&run)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        let _ = st
+            .pg
+            .append_audit_chain(
+                run.tenant_id,
+                actor,
+                "illustration_generated",
+                prev_article.id,
+                serde_json::json!({
+                    "image_id": image_id,
+                    "after_block": block_index,
+                    "bytes": img.bytes.len(),
+                    "content_type": ct,
+                    "via": "block_patch_image",
+                }),
+            )
+            .await;
+
+        if record_in_chat {
+            let session_key = format!("run:{}", run.id);
+            let excerpt: String = target.raw.chars().take(28).collect();
+            let _ = st
+                .pg
+                .insert_chat_message(
+                    run.tenant_id,
+                    &session_key,
+                    Some(run.id),
+                    "user",
+                    &format!("第 {} 段（「{}…」）：{}", block_index + 1, excerpt, instr),
+                    serde_json::json!({ "block_index": block_index }),
+                )
+                .await;
+            let _ = st
+                .pg
+                .insert_chat_message(
+                    run.tenant_id,
+                    &session_key,
+                    Some(run.id),
+                    "assistant",
+                    &format!("已经为第 {} 段生成了一张配图并插在段落下方，原文内容保持不变。不满意可以点配图右上角「重画这张」或顶部「撤回上一版」。", block_index + 1),
+                    serde_json::json!({
+                        "tools": [{ "tool": "intel_generate_illustration", "ok": true, "summary": format!("为第 {} 段生成配图", block_index + 1) }]
+                    }),
+                )
+                .await;
+        }
+
+        let rev_count = st
+            .pg
+            .list_article_revisions(run.tenant_id, run.id, 30)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(1);
+
+        return Ok(serde_json::json!({
+            "ok": true,
+            "run_id": run.id,
+            "block_index": block_index,
+            "image_id": image_id,
+            "preview_url": format!("/api/v1/runs/{run_id}/illustrations/{image_id}"),
+            "new_sha256": new_hash,
+            "revision_count": rev_count,
+            "summary": format!("已为第 {} 段生成并插入配图", block_index + 1)
+        }));
+    }
+
     let (replacement_text, llm_cost, model_label) = if let Some(direct) =
         direct_replacement.map(str::trim).filter(|s| !s.is_empty())
     {
@@ -182,7 +361,8 @@ pub async fn apply_block_patch(
 1. 只输出改写后的这一块 Markdown 文本，不要输出上文、下文、解释、前后引号或额外标题。\n\
 2. 保持原块的 Markdown 结构类型（如原本是 ## 标题就保持 ## 标题，原本是普通段落就输出普通段落，原本是列表就保持列表）。\n\
 3. 严禁编造冻结证据包里不存在的数字或事实；如引用事实，保留原有 [E#] 编号。\n\
-4. 行文自然克制，不堆砌「值得注意的是」「综上所述」等模板 AI 腔。";
+4. 行文自然克制，不堆砌「值得注意的是」「综上所述」等模板 AI 腔。\n\
+5. 严禁凭空编造 ![...](...) 图片语法或虚构任何图片链接。";
 
         let user_prompt = [
             format!("【文章标题】\n{}", prev_article.title),
@@ -224,6 +404,12 @@ pub async fn apply_block_patch(
         let cleaned = strip_outer_markdown_fences(&resp.content);
         if cleaned.is_empty() {
             return Err((StatusCode::BAD_GATEWAY, "模型返回空内容，已保留原文".into()));
+        }
+        if cleaned.contains("![") && !cleaned.contains("/api/v1/runs/") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "纯文字改写不能直接生成图片，请输入「增加一个配图」让我调用生图模型为您生成真配图".into(),
+            ));
         }
         (cleaned, resp.cost_usd, format!("{}/{}", resp.provider_id, resp.model))
     };
@@ -919,4 +1105,19 @@ pub async fn fill_studio_slot(
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_image_insert_instructions_accurately() {
+        assert!(is_image_insert_instruction("增加一个配图"));
+        assert!(is_image_insert_instruction("在这里插张示意图"));
+        assert!(is_image_insert_instruction("帮我画个架构图"));
+        assert!(!is_image_insert_instruction("改得更口语锐利一点"));
+        assert!(!is_image_insert_instruction("把这段精简成两句话"));
+        assert!(!is_image_insert_instruction("删掉配图"));
+    }
 }

@@ -374,22 +374,32 @@ export function ChatWorkbench({
     setJustUpdatedBlockIdx(null);
   }, [activeRunId]);
 
+  const latestAuditSeq = trace?.audits?.[0]?.seq_id ?? 0;
+
   // Check whether the active article run has a cover image without flashing broken icons.
   useEffect(() => {
-    setCoverOk(false);
-    if (!trace || trace.run.workflow_kind === 'image_batch' || trace.run.workflow_kind === 'xhs_card') return;
-    if (!trace.run.article) return;
+    if (!trace || trace.run.workflow_kind === 'image_batch' || trace.run.workflow_kind === 'xhs_card') {
+      setCoverOk(false);
+      return;
+    }
+    if (!trace.run.article) {
+      setCoverOk(false);
+      return;
+    }
     let alive = true;
-    const url = withQueryToken(`/api/v1/runs/${encodeURIComponent(trace.run.id)}/cover`);
+    const base = withQueryToken(`/api/v1/runs/${encodeURIComponent(trace.run.id)}/cover`);
+    const url = `${base}${base.includes('?') ? '&' : '?'}v=${coverRev}-${latestAuditSeq}`;
     fetch(url, { method: 'GET' })
       .then((r) => {
-        if (alive && r.ok) setCoverOk(true);
+        if (alive) setCoverOk(r.ok);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (alive) setCoverOk(false);
+      });
     return () => {
       alive = false;
     };
-  }, [trace?.run.id, trace?.run.article?.article_sha256, trace?.audits?.length, coverRev]);
+  }, [trace?.run.id, trace?.run.article?.article_sha256, latestAuditSeq, coverRev]);
 
   const submit = async (preset?: string) => {
     const text = (preset ?? input).trim();
@@ -845,6 +855,21 @@ export function ChatWorkbench({
                         {copiedRich ? <Check size={13} /> : <Copy size={13} />}
                         {copiedRich ? '已复制排版' : '复制公众号排版'}
                       </button>
+                      {!coverOk && !busyNow && (
+                        <button
+                          type="button"
+                          className="tool-btn cw-press"
+                          disabled={Boolean(regenBusyKey)}
+                          onClick={() => onRegenCover()}
+                        >
+                          {regenBusyKey === 'cover' ? (
+                            <Loader2 size={13} className="cw-spin" />
+                          ) : (
+                            <ImageIcon size={13} />
+                          )}
+                          {regenBusyKey === 'cover' ? '配封面中…' : '配封面'}
+                        </button>
+                      )}
                       {totalArticleImages > 0 && (
                         <button
                           type="button"
@@ -1062,7 +1087,7 @@ export function ChatWorkbench({
                               withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`).includes('?')
                                 ? '&'
                                 : '?'
-                            }v=${coverRev}`}
+                            }v=${coverRev}-${latestAuditSeq}`}
                             alt="文章封面"
                           />
                           <button
@@ -1271,7 +1296,7 @@ export function ChatWorkbench({
                     withQueryToken(`/api/v1/runs/${encodeURIComponent(run.id)}/cover`).includes('?')
                       ? '&'
                       : '?'
-                  }v=${coverRev}`}
+                  }v=${coverRev}-${latestAuditSeq}`}
                   alt="即将上传的封面预览"
                 />
               )}

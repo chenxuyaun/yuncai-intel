@@ -643,15 +643,29 @@ async fn auto_generate_cover_for_run(
         "极简瑞士工程美学插画封面，无任何文字，主题：{}，浅灰白与靛蓝青绿点缀，留白克制，专业出版质感",
         article.title
     );
-    match h
+    let first_try = h
         .router
         .generate(ImageGenRequest {
-            prompt,
+            prompt: prompt.clone(),
             size: "1280x544".into(),
             style_hint: None,
         })
-        .await
-    {
+        .await;
+    let gen_res = match first_try {
+        Ok(img) => Ok(img),
+        Err(e) => {
+            tracing::warn!(error = %e, run_id = %run.id, "auto cover attempt 1 failed; retrying once");
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            h.router
+                .generate(ImageGenRequest {
+                    prompt,
+                    size: "1280x544".into(),
+                    style_hint: None,
+                })
+                .await
+        }
+    };
+    match gen_res {
         Ok(img) => {
             let ct = detect_cover_ct(&img.bytes);
             let key = format!("{}/covers/{}", run.tenant_id, run.id);

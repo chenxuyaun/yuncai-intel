@@ -1204,6 +1204,9 @@ export default function App() {
               setRevisionCount(0);
               setActiveRunId(newId);
             }
+            if (obj.ok && obj.tool === 'intel_generate_cover') {
+              setCoverRev((v) => v + 1);
+            }
             if (obj.ok) {
               void fetchOverview();
               if (currentRunId) {
