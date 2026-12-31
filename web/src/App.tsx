@@ -200,6 +200,7 @@ export default function App() {
   const [chatSearch, setChatSearch] = useState(false);
   const [chatExecTools, setChatExecTools] = useState(true);
   const [chatBusy, setChatBusy] = useState(false);
+  const [patchingBlock, setPatchingBlock] = useState<{ index: number; isImage: boolean } | null>(null);
   const [wechatPushError, setWechatPushError] = useState<string | null>(null);
   const [revisionCount, setRevisionCount] = useState(0);
   const [regenBusyKey, setRegenBusyKey] = useState<string | null>(null);
@@ -937,8 +938,33 @@ export default function App() {
     }
   };
 
-  const handlePatchBlock = async (blockIndex: number, instruction: string): Promise<boolean> => {
+  const handlePatchBlock = async (blockIndex: number, instruction: string, excerpt?: string): Promise<boolean> => {
     if (!activeRunId || busy || chatBusy) return false;
+    const isImgReq =
+      !/(删|去掉|移除|不要图|不用图)/.test(instruction) &&
+      /(配图|插图|示意图|概念图|流程图|架构图|一张图|个图|张图|图片|图解)/.test(instruction) &&
+      /(加|增|添|插|配一|配张|配个|画|生|补|来|做|放)/.test(instruction);
+    const tempUid = `u_blk_${Date.now()}`;
+    const tempAid = `a_blk_${Date.now()}`;
+    const shortEx = (excerpt ?? '').replace(/\s+/g, ' ').trim().slice(0, 22);
+    const userLabel = shortEx
+      ? `第 ${blockIndex + 1} 段（「${shortEx}…」）：${instruction}`
+      : `第 ${blockIndex + 1} 段：${instruction}`;
+    setChatMsgs((prev) => [
+      ...prev,
+      { id: tempUid, role: 'user', content: userLabel },
+      {
+        id: tempAid,
+        role: 'assistant',
+        content: '',
+        steps: [
+          isImgReq
+            ? `正在为第 ${blockIndex + 1} 段生成配图（通常需要 20~40 秒）…`
+            : `正在精准改写第 ${blockIndex + 1} 段…`,
+        ],
+      },
+    ]);
+    setPatchingBlock({ index: blockIndex, isImage: isImgReq });
     setChatBusy(true);
     setError(null);
     try {
@@ -954,9 +980,14 @@ export default function App() {
       await Promise.all([fetchTrace(activeRunId), fetchRunMessages(activeRunId), fetchOverview()]);
       return true;
     } catch (e) {
-      setError(e instanceof Error ? e.message : '局部修改失败');
+      const errMsg = e instanceof Error ? e.message : '局部修改失败';
+      setChatMsgs((prev) =>
+        prev.map((m) => (m.id === tempAid ? { ...m, content: `没能完成这次修改：${errMsg}` } : m))
+      );
+      setError(errMsg);
       return false;
     } finally {
+      setPatchingBlock(null);
       setChatBusy(false);
     }
   };
@@ -1304,11 +1335,13 @@ export default function App() {
             id: m.id,
             role: m.role,
             content: m.content,
+            steps: m.steps,
             actions: m.tools?.map((t) => ({ tool: t.tool, ok: t.ok, summary: t.summary })),
             showSendDraft: Boolean(m.approvalRunId),
             approvalRunId: m.approvalRunId,
           }))}
           chatBusy={chatBusy}
+          patchingBlock={patchingBlock}
           actionBusy={busy}
           revisionCount={revisionCount}
           regenBusyKey={regenBusyKey}

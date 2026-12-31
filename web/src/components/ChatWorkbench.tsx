@@ -115,6 +115,7 @@ function renderInlineMarkdown(text: string): ReactNode[] {
 function ArticlePreview({
   markdown,
   selectedBlockIndex,
+  patchingBlock,
   justUpdatedBlockIndex,
   regenBusyKey,
   onSelectBlock,
@@ -122,6 +123,7 @@ function ArticlePreview({
 }: {
   markdown: string;
   selectedBlockIndex: number | null;
+  patchingBlock: { index: number; isImage: boolean } | null;
   justUpdatedBlockIndex: number | null;
   regenBusyKey: string | null;
   onSelectBlock: (block: MarkdownBlock) => void;
@@ -244,23 +246,44 @@ function ArticlePreview({
       {blocks.map((b) => {
         const editable = b.kind !== 'image' && b.kind !== 'hr';
         const isSel = selectedBlockIndex === b.index;
+        const isPatching = patchingBlock?.index === b.index;
         const isFresh = justUpdatedBlockIndex === b.index;
         return (
           <div
             key={`${b.index}-${b.kind}`}
-            className={`cw-block ${editable ? 'editable' : ''} ${isSel ? 'selected' : ''} ${isFresh ? 'fresh' : ''}`}
+            className={`cw-block ${editable ? 'editable' : ''} ${isSel || isPatching ? 'selected' : ''} ${isFresh ? 'fresh' : ''}`}
           >
             {editable && (
               <button
                 type="button"
                 className="cw-block-edit-pill cw-press"
+                disabled={Boolean(patchingBlock)}
                 onClick={() => onSelectBlock(b)}
                 title="只修改这一段，其余段落原样保留"
               >
-                <Pencil size={11} /> {isSel ? '修改中' : '改这段'}
+                {isPatching ? (
+                  <>
+                    <Loader2 size={11} className="cw-spin" />
+                    {patchingBlock.isImage ? '生图中…' : '改写中…'}
+                  </>
+                ) : (
+                  <>
+                    <Pencil size={11} /> {isSel ? '修改中' : '改这段'}
+                  </>
+                )}
               </button>
             )}
             {renderBlockContent(b)}
+            {isPatching && (
+              <div className="cw-block-busy-note">
+                <Loader2 size={13} className="cw-spin" />
+                <span>
+                  {patchingBlock.isImage
+                    ? '正在为这一段生成配图并插入下方（通常需要 20~40 秒）…'
+                    : '正在按你的要求改写这一段…'}
+                </span>
+              </div>
+            )}
           </div>
         );
       })}
@@ -306,6 +329,7 @@ interface Props {
   trace: RunTraceData | null;
   chatMsgs: SimpleChatMsg[];
   chatBusy: boolean;
+  patchingBlock: { index: number; isImage: boolean } | null;
   actionBusy: boolean;
   revisionCount: number;
   regenBusyKey: string | null;
@@ -315,7 +339,7 @@ interface Props {
   onSelectRun: (id: string) => void;
   onNewChat: () => void;
   onSend: (text: string) => void;
-  onPatchBlock: (blockIndex: number, instruction: string) => Promise<boolean>;
+  onPatchBlock: (blockIndex: number, instruction: string, excerpt?: string) => Promise<boolean>;
   onUndoArticle: () => void;
   onRegenCover: (prompt?: string) => void;
   onRegenIllustration: (imageId: string, prompt?: string) => void;
@@ -334,6 +358,7 @@ export function ChatWorkbench({
   trace,
   chatMsgs,
   chatBusy,
+  patchingBlock,
   actionBusy,
   revisionCount,
   regenBusyKey,
@@ -407,9 +432,10 @@ export function ChatWorkbench({
     setInput('');
     if (selectedBlock && !preset) {
       const targetIdx = selectedBlock.index;
-      const ok = await onPatchBlock(targetIdx, text);
+      const targetExcerpt = selectedBlock.raw;
+      setSelectedBlock(null);
+      const ok = await onPatchBlock(targetIdx, text, targetExcerpt);
       if (ok) {
-        setSelectedBlock(null);
         setJustUpdatedBlockIdx(targetIdx);
         window.setTimeout(() => setJustUpdatedBlockIdx(null), 2600);
       }
@@ -669,7 +695,8 @@ export function ChatWorkbench({
                       : chatBusy && m.role === 'assistant'
                         ? (
                           <span className="cw-thinking">
-                            <Loader2 size={14} className="cw-spin" /> 正在处理…
+                            <Loader2 size={14} className="cw-spin" />
+                            {m.steps?.[m.steps.length - 1] || '正在处理…'}
                           </span>
                         )
                         : ''}
@@ -743,7 +770,15 @@ export function ChatWorkbench({
                 disabled={chatBusy || !input.trim()}
                 onClick={() => void submit()}
               >
-                <Send size={14} /> {selectedBlock ? '仅改这段' : '发送'}
+                {chatBusy ? (
+                  <>
+                    <Loader2 size={14} className="cw-spin" /> 处理中…
+                  </>
+                ) : (
+                  <>
+                    <Send size={14} /> {selectedBlock ? '仅改这段' : '发送'}
+                  </>
+                )}
               </button>
             </div>
           </div>
@@ -1108,6 +1143,7 @@ export function ChatWorkbench({
                       <ArticlePreview
                         markdown={run.article.markdown}
                         selectedBlockIndex={selectedBlock?.index ?? null}
+                        patchingBlock={patchingBlock}
                         justUpdatedBlockIndex={justUpdatedBlockIdx}
                         regenBusyKey={regenBusyKey}
                         onSelectBlock={(blk) => {
