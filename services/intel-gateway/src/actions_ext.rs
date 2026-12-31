@@ -108,6 +108,19 @@ pub fn ext_tool_catalog_json() -> Vec<serde_json::Value> {
             "inputSchema": { "type": "object", "properties": {} }
         }),
         serde_json::json!({
+            "name": "intel_update_writing_preferences",
+            "description": "用大白话记住、删除或查看作者的长期写作与配图习惯（如禁用词、语气风格、视觉偏好），自动在后续写稿与小红书制作中生效",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["add", "remove", "replace", "clear", "list"] },
+                    "item": { "type": "string", "description": "单条习惯描述" },
+                    "items": { "type": "array", "items": { "type": "string" }, "description": "多条习惯描述" }
+                },
+                "required": ["action"]
+            }
+        }),
+        serde_json::json!({
             "name": "intel_get_models",
             "description": "读取脱敏后的模型中心配置（供应商元数据、QPS/超时、单价与 5 角色绑定；永不返回明文 API Key）",
             "inputSchema": { "type": "object", "properties": {} }
@@ -362,6 +375,67 @@ pub async fn execute_ext_tool(
                 "run_status": resp.run_status,
                 "audit_entry_hash": resp.audit_entry_hash,
                 "summary": format!("已驳回草稿：{comment}")
+            }))
+        }.await),
+        "intel_update_writing_preferences" => Some(async {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list").trim();
+            let mut incoming: Vec<String> = Vec::new();
+            if let Some(s) = args.get("item").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                incoming.push(s.to_string());
+            }
+            if let Some(arr) = args.get("items").and_then(|v| v.as_array()) {
+                for x in arr {
+                    if let Some(s) = x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        incoming.push(s.to_string());
+                    }
+                }
+            }
+            let cur = settings::load_policy();
+            if action == "list" {
+                return Ok(serde_json::json!({
+                    "writing_preferences": cur.writing_preferences,
+                    "summary": format!("当前已记住 {} 条写作习惯", cur.writing_preferences.len())
+                }));
+            }
+            let mut next_prefs = cur.writing_preferences.clone();
+            match action {
+                "add" => {
+                    for it in incoming {
+                        if !next_prefs.iter().any(|p| p == &it) {
+                            next_prefs.push(it);
+                        }
+                    }
+                }
+                "remove" => {
+                    next_prefs.retain(|p| !incoming.iter().any(|rm| p.contains(rm) || rm.contains(p)));
+                }
+                "replace" => {
+                    next_prefs = incoming;
+                }
+                "clear" => {
+                    next_prefs.clear();
+                }
+                _ => return Err("action 仅支持 add / remove / replace / clear / list".into()),
+            }
+            let mut updated = cur;
+            updated.writing_preferences = next_prefs;
+            let saved = settings::save_policy(updated)?;
+            let cfg_ver = st.router.reload_from_disk().await;
+            st.broadcast_config_updated(cfg_ver, None, "policy").await;
+            let _ = st
+                .pg
+                .append_audit_chain(
+                    default_tenant_id(),
+                    actor,
+                    "writing_preferences_updated",
+                    Uuid::now_v7(),
+                    serde_json::json!({ "action": action, "count": saved.writing_preferences.len() }),
+                )
+                .await;
+            Ok(serde_json::json!({
+                "writing_preferences": saved.writing_preferences,
+                "policy_version": saved.policy_version,
+                "summary": format!("已更新你的写作习惯（当前共 {} 条），后续写稿与配图会自动生效", saved.writing_preferences.len())
             }))
         }.await),
         "intel_get_policy" => Some(async {

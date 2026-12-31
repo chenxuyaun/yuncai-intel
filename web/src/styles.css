@@ -1371,6 +1371,114 @@ code, pre, kbd { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Me
 .cw-mini-link:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .cw-figure { margin: 18px 0; }
+.cw-cite-sup {
+  display: inline-block;
+  margin-left: 2px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: #EFF6FF;
+  color: #1D4ED8;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.5;
+  vertical-align: super;
+}
+.cw-img-fallback {
+  padding: 28px 16px;
+  border-radius: 12px;
+  border: 1px dashed rgba(17, 19, 24, 0.14);
+  background: #FAF9F6;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.cw-refs-card {
+  margin-top: 24px;
+  padding: 12px 15px;
+  border-radius: 14px;
+  background: #FAF9F6;
+  border: 1px solid rgba(17, 19, 24, 0.07);
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.cw-refs-card summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink-2);
+  user-select: none;
+}
+.cw-refs-card ul {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cw-refs-card li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cw-refs-card a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink-2);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cw-refs-card a:hover { color: var(--blue); }
+.cw-xhs-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.cw-xhs-title-row h2 { margin: 0; }
+.cw-xhs-count {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.cw-xhs-count.ok { background: #DCFCE7; color: #166534; }
+.cw-xhs-count.warn { background: #FEF3C7; color: #92400E; }
+.cw-pref-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.cw-pref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #F4F3F0;
+  border: 1px solid rgba(17, 19, 24, 0.08);
+  font-size: 12px;
+  color: var(--ink);
+}
+.cw-pref-chip button {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.cw-pref-chip button:hover { color: #B91C1C; }
 .cw-figure img { width: 100%; border-radius: 10px; border: 1px solid var(--border); display: block; }
 .cw-figure figcaption { margin-top: 6px; font-size: 12px; color: var(--muted); text-align: center; }
 .cw-table-wrap { overflow-x: auto; margin: 16px 0; }

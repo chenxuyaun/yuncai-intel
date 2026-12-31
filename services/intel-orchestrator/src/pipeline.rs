@@ -363,12 +363,18 @@ pub(crate) async fn draft_and_audit(
 
     h.check_cancelled()?;
     let policy = h.router.policy().await;
+    let pref_block = policy.writing_preferences_block();
+    let writer_sys = if pref_block.is_empty() {
+        policy.writer_prompt.clone()
+    } else {
+        format!("{}\n\n{pref_block}", policy.writer_prompt)
+    };
     let llm_resp = tokio::select! {
         _ = h.wait_cancelled() => return Err(CANCELLED_ERR.into()),
         res = h.router.complete_stream(
             LlmRequest {
                 role: ModelRole::Draft,
-                static_system_prefix: policy.writer_prompt.clone(),
+                static_system_prefix: writer_sys,
                 user_prompt: prompt,
                 temperature: if editorial_feedback.is_some() {
                     policy.fork_temperature
@@ -492,11 +498,16 @@ pub(crate) async fn draft_and_audit(
                 current_article.markdown
             );
             let t_r = Instant::now();
+            let reviser_sys = if pref_block.is_empty() {
+                policy.reviser_prompt.clone()
+            } else {
+                format!("{}\n\n{pref_block}", policy.reviser_prompt)
+            };
             match h
                 .router
                 .complete(LlmRequest {
                     role: ModelRole::Draft,
-                    static_system_prefix: policy.reviser_prompt.clone(),
+                    static_system_prefix: reviser_sys,
                     user_prompt: rev_prompt,
                     temperature: policy.reviser_temperature,
                     json_mode: false,

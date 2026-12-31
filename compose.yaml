@@ -8,6 +8,8 @@ services:
   postgres:
     image: pgvector/pgvector:pg18
     container_name: yuncai-intel-pg18
+    mem_limit: 512m
+    shm_size: 128m
     environment:
       POSTGRES_DB: yuncai_intel
       POSTGRES_USER: intel
@@ -28,6 +30,7 @@ services:
   nats:
     image: nats:2.11-alpine
     container_name: yuncai-intel-nats
+    mem_limit: 256m
     command: ["-js", "-sd", "/data", "-m", "8222", "-p", "4222"]
     ports:
       - "127.0.0.1:4222:4222"
@@ -38,6 +41,7 @@ services:
   seaweedfs:
     image: chrislusf/seaweedfs:latest
     container_name: yuncai-intel-seaweedfs
+    mem_limit: 512m
     command: ["mini", "-dir=/data", "-s3.port=8333"]
     ports:
       - "127.0.0.1:8333:8333"

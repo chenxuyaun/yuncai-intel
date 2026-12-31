@@ -382,11 +382,17 @@ pub async fn apply_block_patch(
         .join("\n\n");
 
         let policy = st.router.policy().await;
+        let pref_block = policy.writing_preferences_block();
+        let sys_with_prefs = if pref_block.is_empty() {
+            sys_prefix.to_string()
+        } else {
+            format!("{sys_prefix}\n\n{pref_block}")
+        };
         let resp = st
             .router
             .complete(LlmRequest {
                 role: ModelRole::Draft,
-                static_system_prefix: sys_prefix.into(),
+                static_system_prefix: sys_with_prefs,
                 user_prompt,
                 temperature: policy.reviser_temperature,
                 json_mode: false,

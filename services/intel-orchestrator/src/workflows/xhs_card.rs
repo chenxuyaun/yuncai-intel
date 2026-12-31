@@ -1,6 +1,6 @@
 use crate::pipeline::{record_checkpoint, OrchestratorHandle, CANCELLED_ERR};
 use chrono::Utc;
-use domain_core::{WorkflowRun, WORKFLOW_KIND_XHS_CARD};
+use domain_core::{enforce_xhs_title_limit, xhs_title_units, WorkflowRun, WORKFLOW_KIND_XHS_CARD};
 use ports::{ImageGenPort, ImageGenRequest, KnowledgeStorePort, LlmPort, LlmRequest, ModelRole};
 use std::time::Instant;
 use uuid::Uuid;
@@ -59,6 +59,21 @@ pub(crate) async fn execute_xhs_card(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    let source_run_id = input
+        .get("source_run_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+    let mut source_article_block = String::new();
+    if let Some(src_id) = source_run_id
+        && let Ok(Some(src_run)) = h.pg.get_run(src_id).await
+        && let Some(art) = src_run.article
+    {
+        let excerpt: String = art.markdown.chars().take(4200).collect();
+        source_article_block = format!(
+            "\n\n【原始定稿长文（严格基于此文提炼改编，不得编造超出此文的数据与结论）】\n标题：{}\n正文：\n{}",
+            art.title, excerpt
+        );
+    }
 
     if topic.is_empty() {
         return Err("小红书图文主题不能为空".into());
@@ -90,9 +105,11 @@ pub(crate) async fn execute_xhs_card(
     h.pg.upsert_run(run).await.map_err(|e| e.to_string())?;
 
     let t0 = Instant::now();
+    let pref_block = policy.writing_preferences_block();
     let plan_sys = format!(
-        "{}\n\n请扩展输出严格合法 JSON 对象：\n{{\n  \"title\": \"≤20字爆款标题\",\n  \"body\": \"分段清晰的小红书正文（不含编造数据）\",\n  \"tags\": [\"标签1\", \"标签2\", \"标签3\"],\n  \"cards\": [\n    {{ \"caption\": \"本页核心卖点短句\", \"prompt\": \"竖版 3:4 简洁高级中文插画/摄影描述，无任何文字、无水印\" }}\n  ]\n}}\ncards 数组必须恰好包含 {count} 项，第 1 项为封面，其余为内容页。",
-        policy.derive_xhs_prompt
+        "{}{}\n\n请扩展输出严格合法 JSON 对象：\n{{\n  \"title\": \"≤20个汉字单位的爆款标题（中文算1、英文数字算0.5）\",\n  \"body\": \"分段清晰、口语自然的小红书正文（不含编造数据，不要保留 [E#] 原始编号）\",\n  \"tags\": [\"标签1\", \"标签2\", \"标签3\"],\n  \"cards\": [\n    {{ \"caption\": \"本页核心卖点短句\", \"prompt\": \"竖版 3:4 简洁高级中文插画/摄影描述，无任何文字、无水印\" }}\n  ]\n}}\ncards 数组必须恰好包含 {count} 项，第 1 项为封面，其余为内容页。",
+        policy.derive_xhs_prompt,
+        if pref_block.is_empty() { String::new() } else { format!("\n\n{pref_block}") }
     );
     let style_line = style_hint
         .as_deref()
@@ -103,7 +120,7 @@ pub(crate) async fn execute_xhs_card(
         .complete(LlmRequest {
             role: ModelRole::Assist,
             static_system_prefix: plan_sys,
-            user_prompt: format!("主题：{topic}\n卡片张数：{count}{style_line}"),
+            user_prompt: format!("主题：{topic}\n卡片张数：{count}{style_line}{source_article_block}"),
             temperature: policy.derive_temperature,
             json_mode: true,
             prefer_pro: false,
@@ -118,12 +135,13 @@ pub(crate) async fn execute_xhs_card(
 
     let plan_val: serde_json::Value = serde_json::from_str(strip_json_fences(&resp.content))
         .unwrap_or_else(|_| serde_json::json!({ "title": topic, "body": resp.content, "tags": [], "cards": [] }));
-    let note_title = plan_val
+    let raw_title = plan_val
         .get("title")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&topic)
-        .to_string();
+        .unwrap_or(&topic);
+    let note_title = enforce_xhs_title_limit(raw_title, 20.0);
+    let title_units = xhs_title_units(&note_title);
     let note_body = plan_val
         .get("body")
         .and_then(|v| v.as_str())
@@ -259,7 +277,9 @@ pub(crate) async fn execute_xhs_card(
 
         run.artifact_json = Some(serde_json::json!({
             "kind": WORKFLOW_KIND_XHS_CARD,
+            "source_run_id": source_run_id,
             "title": note_title,
+            "title_units": title_units,
             "body": note_body,
             "tags": tags,
             "size": size,

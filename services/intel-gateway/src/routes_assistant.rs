@@ -37,7 +37,7 @@ const REACT_SYSTEM_PREFIX: &str = r#"你是「云说情报」的智能体调度�
 - intel_preview_snapshot: { "snapshot_id": "UUID" }
 - intel_start_article: { "title": "选题", "max_sources": 5 }
 - intel_start_image_batch: { "prompt": "画面", "count": 1, "size": "1024x576", "style_hint": "可选", "expand_prompt": true }
-- intel_start_xhs_card: { "topic": "笔记主题", "count": 3, "size": "864x1152", "style_hint": "可选" }
+- intel_start_xhs_card: { "topic": "笔记主题", "source_run_id": "可选：若要把当前文章拆成小红书套图，传当前文章的 run_id", "count": 3, "size": "864x1152", "style_hint": "可选" }
 - intel_fork_run: { "run_id": "可选", "editorial_feedback": "新角度" }
 - intel_revise_article: { "run_id": "可选", "extra_note": "可选要求" }
 - intel_edit_block: { "run_id": "可选", "block_index": 0, "instruction": "只改这一段的要求" } （精准局部改某一段，不碰其他段落，支持撤回）
@@ -49,6 +49,7 @@ const REACT_SYSTEM_PREFIX: &str = r#"你是「云说情报」的智能体调度�
 - intel_retry_run: { "run_id": "可选" }
 - intel_cancel_run: { "run_id": "可选" } （立即停止正在运行的任务，保留已完成阶段）
 - intel_reject_draft: { "run_id": "可选", "comment": "驳回原因" }
+- intel_update_writing_preferences: { "action": "add|remove|replace|clear|list", "item": "如：禁用综上所述，风格克制锐利" } （当用户说「记住以后…」「不要用某某词」「记住我的写作习惯」时优先用这个工具）
 - intel_get_policy: {}
 - intel_update_policy: { "patch": { "字段名": 值 } }
 - intel_reset_policy: {}
@@ -268,7 +269,7 @@ fn build_shared_state_text(
         .join(", ");
 
     format!(
-        "【当前选中任务】\n{active_detail}\n\n【最近任务列表（*为当前选中）】\n{runs_summary}\n\n【模型中心 v{}（密钥已脱敏）】\n{providers_summary}\n角色路由：{roles_summary}\n\n【策略 v{}】\nauthor_name={} | search_provider_id={:?} | auto_revise_max_rounds={} | auto_generate_cover={} | default_max_sources={} | decompose_max_chunks={} | image_max_batch={}",
+        "【当前选中任务】\n{active_detail}\n\n【最近任务列表（*为当前选中）】\n{runs_summary}\n\n【模型中心 v{}（密钥已脱敏）】\n{providers_summary}\n角色路由：{roles_summary}\n\n【策略 v{}】\nauthor_name={} | search_provider_id={:?} | auto_revise_max_rounds={} | auto_generate_cover={} | default_max_sources={} | decompose_max_chunks={} | image_max_batch={}\n已记住的作者写作习惯（{}条）：{}",
         models.config_version,
         policy.policy_version,
         policy.author_name,
@@ -278,6 +279,12 @@ fn build_shared_state_text(
         policy.default_max_sources,
         policy.decompose_max_chunks,
         policy.image_max_batch,
+        policy.writing_preferences.len(),
+        if policy.writing_preferences.is_empty() {
+            "暂无".to_string()
+        } else {
+            policy.writing_preferences.join("；")
+        }
     )
 }
 

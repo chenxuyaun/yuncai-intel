@@ -1106,6 +1106,42 @@ export default function App() {
     }
   };
 
+  const handleDeriveXhsCards = async (sourceRunId: string, articleTitle: string) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/v1/runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: articleTitle,
+          workflow_kind: 'xhs_card',
+          input: {
+            topic: articleTitle,
+            source_run_id: sourceRunId,
+            count: 3,
+            size: '864x1152',
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      const newId = String(data.run_id);
+      clearedForNewChatRef.current = false;
+      activeRunIdRef.current = newId;
+      setTrace(null);
+      setRevisionCount(0);
+      setActiveRunId(newId);
+      setNotice('已基于这篇定稿长文开始制作 3 张小红书套图');
+      await fetchOverview();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '发起小红书派生失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCancelRun = async (runId?: string) => {
     const targetId = runId || activeRunId;
     if (!targetId || busy) return;
@@ -1368,6 +1404,7 @@ export default function App() {
           onRegenIllustration={(imageId, prompt) => void handleRegenIllustration(imageId, prompt)}
           onRegenStudioImage={(imageId, prompt) => void handleRegenStudioImage(imageId, prompt)}
           onFillStudioSlot={(index, caption, prompt) => void handleFillStudioSlot(index, caption, prompt)}
+          onDeriveXhsCards={(sourceRunId, title) => void handleDeriveXhsCards(sourceRunId, title)}
           onApproveDraft={() => handleApprove(true)}
           onCancel={(rid) => void handleCancelRun(rid)}
           onRetry={(rid) => void handleRetryRun(rid)}

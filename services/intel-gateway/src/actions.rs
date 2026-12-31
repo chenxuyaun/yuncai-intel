@@ -57,11 +57,12 @@ pub fn safe_tool_catalog_json() -> serde_json::Value {
         },
         {
             "name": "intel_start_xhs_card",
-            "description": "发起小红书图文套图工作流（文案策划+标签+竖版套图生成归档）",
+            "description": "发起小红书图文套图工作流（文案策划+标签+3:4 竖版套图生成归档）；传入 source_run_id 可直接基于定稿长文一鱼多吃拆成套图",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "topic": { "type": "string", "description": "笔记主题" },
+                    "source_run_id": { "type": "string", "description": "可选：来源公众号文章的 run_id，传入后自动复用定稿全文提炼卡片" },
                     "count": { "type": "integer", "description": "卡片张数 (1-8，默认 3)" },
                     "size": { "type": "string", "description": "默认 864x1152" },
                     "style_hint": { "type": "string" }
@@ -314,8 +315,14 @@ pub async fn execute_safe_tool(
                 .clamp(1, policy.image_max_batch.clamp(1, 8) as u64) as u32;
             let size = args.get("size").and_then(|v| v.as_str()).unwrap_or("864x1152");
             let style_hint = args.get("style_hint").and_then(|v| v.as_str());
+            let source_run_id = args
+                .get("source_run_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let input_val = serde_json::json!({
                 "topic": topic,
+                "source_run_id": source_run_id,
                 "count": count,
                 "size": size,
                 "style_hint": style_hint,

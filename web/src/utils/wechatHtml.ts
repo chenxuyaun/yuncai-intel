@@ -5,12 +5,26 @@ export interface ExtractedArticleImage {
   isLocal: boolean;
 }
 
+export interface WeChatEvidenceRef {
+  ref_code: string;
+  source_title: string;
+  canonical_url: string;
+}
+
 export interface CompiledWeChatHtml {
   html: string;
   plainText: string;
   images: ExtractedArticleImage[];
   localImages: ExtractedArticleImage[];
   footnotes: { index: number; label: string; url: string }[];
+}
+
+export function xhsTitleUnits(title: string): number {
+  let sum = 0;
+  for (const ch of title) {
+    sum += ch.charCodeAt(0) <= 0x7f ? 0.5 : 1;
+  }
+  return sum;
 }
 
 function escapeHtml(s: string): string {
@@ -31,7 +45,8 @@ export function isLocalOrPrivateImageUrl(url: string): boolean {
 
 function formatInline(
   raw: string,
-  footnotes: { index: number; label: string; url: string }[]
+  footnotes: { index: number; label: string; url: string }[],
+  evidenceMap?: Map<string, WeChatEvidenceRef>
 ): string {
   const escaped = escapeHtml(raw);
   // Convert external markdown links [label](https://...) into clean inline text + bottom footnote,
@@ -48,7 +63,18 @@ function formatInline(
       return `<span style="color:#1e40af;border-bottom:1px dashed #93c5fd;">${label}</span><sup style="color:#64748b;font-size:11px;margin-left:2px;">[${idx}]</sup>`;
     }
   );
-  const withBold = withLinks.replace(
+  // Convert grounded [E#] citation tags cleanly into numbered reader-friendly superscripts + bottom references.
+  const withEvidence = withLinks.replace(/\s*\[(E\d+)\]/g, (_m, code: string) => {
+    const ev = evidenceMap?.get(code);
+    if (!ev) return '';
+    const existing = footnotes.find((f) => f.url === ev.canonical_url);
+    const idx = existing ? existing.index : footnotes.length + 1;
+    if (!existing) {
+      footnotes.push({ index: idx, label: ev.source_title || code, url: ev.canonical_url });
+    }
+    return `<sup style="color:#64748b;font-size:11px;margin-left:2px;">[${idx}]</sup>`;
+  });
+  const withBold = withEvidence.replace(
     /\*\*([^*]+)\*\*/g,
     '<strong style="color:#111827;font-weight:700;">$1</strong>'
   );
@@ -64,7 +90,8 @@ function formatInline(
 
 function renderTable(
   tableLines: string[],
-  footnotes: { index: number; label: string; url: string }[]
+  footnotes: { index: number; label: string; url: string }[],
+  evidenceMap?: Map<string, WeChatEvidenceRef>
 ): string {
   const rows = tableLines
     .filter((r) => !/^\|[\s:|-]+\|$/.test(r.trim()))
@@ -74,7 +101,7 @@ function renderTable(
         .replace(/^\|/, '')
         .replace(/\|$/, '')
         .split('|')
-        .map((c) => formatInline(c.trim(), footnotes))
+        .map((c) => formatInline(c.trim(), footnotes, evidenceMap))
     );
   if (rows.length === 0) return '';
   const ths = rows[0]
@@ -106,9 +133,13 @@ function renderTable(
  */
 export function compileWeChatRichHtml(
   markdown: string,
-  options?: { stripLocalImages?: boolean }
+  options?: { stripLocalImages?: boolean; evidenceItems?: WeChatEvidenceRef[] }
 ): CompiledWeChatHtml {
   const stripLocalImages = options?.stripLocalImages ?? true;
+  const evidenceMap =
+    options?.evidenceItems && options.evidenceItems.length > 0
+      ? new Map(options.evidenceItems.map((it) => [it.ref_code, it]))
+      : undefined;
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const parts: string[] = [];
   const images: ExtractedArticleImage[] = [];
@@ -172,7 +203,8 @@ export function compileWeChatRichHtml(
       parts.push(
         `<h3 style="font-size:16px;font-weight:700;color:#1e293b;margin:20px 0 8px;line-height:1.45;">${formatInline(
           line.slice(4).trim(),
-          footnotes
+          footnotes,
+          evidenceMap
         )}</h3>`
       );
       i++;
@@ -182,7 +214,8 @@ export function compileWeChatRichHtml(
       parts.push(
         `<h2 style="font-size:18px;font-weight:700;color:#111827;margin:26px 0 10px;padding-bottom:6px;border-bottom:1px solid #e5e7eb;line-height:1.4;">${formatInline(
           line.slice(3).trim(),
-          footnotes
+          footnotes,
+          evidenceMap
         )}</h2>`
       );
       i++;
@@ -192,7 +225,8 @@ export function compileWeChatRichHtml(
       parts.push(
         `<h1 style="font-size:21px;font-weight:800;color:#111827;margin:12px 0 16px;line-height:1.35;">${formatInline(
           line.slice(2).trim(),
-          footnotes
+          footnotes,
+          evidenceMap
         )}</h1>`
       );
       i++;
@@ -210,7 +244,7 @@ export function compileWeChatRichHtml(
     if (line.startsWith('> ')) {
       const quoteLines: string[] = [];
       while (i < lines.length && lines[i].trim().startsWith('> ')) {
-        quoteLines.push(formatInline(lines[i].trim().slice(2).trim(), footnotes));
+        quoteLines.push(formatInline(lines[i].trim().slice(2).trim(), footnotes, evidenceMap));
         i++;
       }
       parts.push(
@@ -228,7 +262,7 @@ export function compileWeChatRichHtml(
         tbl.push(lines[i].trim());
         i++;
       }
-      const rendered = renderTable(tbl, footnotes);
+      const rendered = renderTable(tbl, footnotes, evidenceMap);
       if (rendered) parts.push(rendered);
       continue;
     }
@@ -237,7 +271,7 @@ export function compileWeChatRichHtml(
     if (/^[-*]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
-        items.push(formatInline(lines[i].trim().replace(/^[-*]\s+/, ''), footnotes));
+        items.push(formatInline(lines[i].trim().replace(/^[-*]\s+/, ''), footnotes, evidenceMap));
         i++;
       }
       parts.push(
@@ -252,7 +286,7 @@ export function compileWeChatRichHtml(
     if (/^\d+\.\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(formatInline(lines[i].trim().replace(/^\d+\.\s+/, ''), footnotes));
+        items.push(formatInline(lines[i].trim().replace(/^\d+\.\s+/, ''), footnotes, evidenceMap));
         i++;
       }
       parts.push(
@@ -276,7 +310,7 @@ export function compileWeChatRichHtml(
       !/^\d+\.\s+/.test(lines[i].trim()) &&
       !/^!\[[^\]]*\]\([^)\s]+\)$/.test(lines[i].trim())
     ) {
-      paraLines.push(formatInline(lines[i].trim(), footnotes));
+      paraLines.push(formatInline(lines[i].trim(), footnotes, evidenceMap));
       i++;
     }
     if (paraLines.length > 0) {
@@ -316,8 +350,11 @@ export function compileWeChatRichHtml(
 /**
  * Copies WeChat-compatible rich HTML (`text/html` + `text/plain` fallback) to the system clipboard.
  */
-export async function copyWeChatRichText(markdown: string): Promise<CompiledWeChatHtml> {
-  const compiled = compileWeChatRichHtml(markdown, { stripLocalImages: true });
+export async function copyWeChatRichText(
+  markdown: string,
+  evidenceItems?: WeChatEvidenceRef[]
+): Promise<CompiledWeChatHtml> {
+  const compiled = compileWeChatRichHtml(markdown, { stripLocalImages: true, evidenceItems });
 
   if (typeof navigator !== 'undefined' && navigator.clipboard && typeof ClipboardItem !== 'undefined') {
     try {

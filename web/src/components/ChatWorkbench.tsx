@@ -22,7 +22,7 @@ import {
 import { withQueryToken } from '../utils/apiAuth';
 import { extractIllustrationId, splitMarkdownBlocks, type MarkdownBlock } from '../utils/markdownBlocks';
 import { pickLatestAuditByAction } from '../utils/traceHelpers';
-import { compileWeChatRichHtml, copyWeChatRichText } from '../utils/wechatHtml';
+import { compileWeChatRichHtml, copyWeChatRichText, xhsTitleUnits } from '../utils/wechatHtml';
 import { diagnoseWeChatError } from '../utils/wechatDiagnostics';
 import type { RunSummary, RunTraceData } from '../types';
 
@@ -56,6 +56,7 @@ const TOOL_LABELS: Record<string, string> = {
   intel_reject_draft: '退回重写',
   intel_get_policy: '查看偏好设置',
   intel_update_policy: '更新偏好设置',
+  intel_update_writing_preferences: '记住写作习惯',
   intel_reset_policy: '恢复默认设置',
   intel_get_models: '查看可用模型',
   intel_update_role_bindings: '切换默认模型',
@@ -99,7 +100,7 @@ function isBusyStatus(status?: string): boolean {
 }
 
 function renderInlineMarkdown(text: string): ReactNode[] {
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[E\d+\])/g);
   return tokens.map((tok, idx) => {
     if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
       return <strong key={idx}>{tok.slice(2, -2)}</strong>;
@@ -107,8 +108,28 @@ function renderInlineMarkdown(text: string): ReactNode[] {
     if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
       return <code key={idx}>{tok.slice(1, -1)}</code>;
     }
+    if (/^\[E\d+\]$/.test(tok)) {
+      return (
+        <sup key={idx} className="cw-cite-sup" title={`参考来源 ${tok.slice(1, -1)}`}>
+          {tok.slice(1, -1)}
+        </sup>
+      );
+    }
     return tok;
   });
+}
+
+function SafeArticleImg({ src, alt }: { src: string; alt: string }) {
+  const [broken, setBroken] = useState(false);
+  if (broken) {
+    return (
+      <div className="cw-img-fallback">
+        <ImageIcon size={18} />
+        <span>配图暂时无法加载（{alt}）</span>
+      </div>
+    );
+  }
+  return <img src={src} alt={alt} onError={() => setBroken(true)} />;
 }
 
 /** Block-aligned Markdown renderer supporting surgical per-paragraph tweaks & inline image regen. */
@@ -154,7 +175,7 @@ function ArticlePreview({
       return (
         <figure className="cw-figure">
           <div className="cw-img-stage">
-            <img src={src} alt={alt} />
+            <SafeArticleImg src={src} alt={alt} />
             {illId && (
               <button
                 type="button"
@@ -345,6 +366,7 @@ interface Props {
   onRegenIllustration: (imageId: string, prompt?: string) => void;
   onRegenStudioImage: (imageId: string, prompt?: string) => void;
   onFillStudioSlot: (index: number, caption?: string, prompt?: string) => void;
+  onDeriveXhsCards: (sourceRunId: string, title: string) => void;
   onApproveDraft: () => Promise<boolean>;
   onCancel: (runId: string) => void;
   onRetry: (runId: string) => void;
@@ -374,6 +396,7 @@ export function ChatWorkbench({
   onRegenIllustration,
   onRegenStudioImage,
   onFillStudioSlot,
+  onDeriveXhsCards,
   onApproveDraft,
   onCancel,
   onRetry,
@@ -546,19 +569,60 @@ export function ChatWorkbench({
   const handleCopyWeChatRich = async () => {
     if (!run?.article) return;
     try {
-      const res = await copyWeChatRichText(run.article.markdown);
+      const res = await copyWeChatRichText(run.article.markdown, run.evidence_bundle?.items);
       setCopiedRich(true);
       window.setTimeout(() => setCopiedRich(false), 2400);
       if (res.localImages.length > 0 || coverOk) {
-        onNotice('已复制公众号排版，去公众号编辑器 Ctrl+V 即可；配图可点旁边「下载配图」手动拖入');
+        onNotice('已复制公众号排版（参考来源已整理到文末），配图可点「下载配图」拖入编辑器');
       } else {
-        onNotice('已复制公众号排版，直接去微信公众平台 Ctrl+V 粘贴即可');
+        onNotice('已复制公众号排版（参考来源已整理到文末），直接去公众号编辑器 Ctrl+V 即可');
       }
     } catch {
       void navigator.clipboard.writeText(run.article.markdown);
       onNotice('已复制正文文本');
     }
   };
+
+  const handleDownloadAllStudioImages = () => {
+    if (studioImages.length === 0) return;
+    studioImages.forEach((img, idx) => {
+      const src = withQueryToken(img.preview_url);
+      const ext = img.content_type.split('/')[1] || 'png';
+      window.setTimeout(() => {
+        triggerDownloadUrl(src, `${kind === 'xhs_card' ? 'xhs' : 'img'}-${String(img.index).padStart(2, '0')}.${ext}`);
+      }, idx * 260);
+    });
+    onNotice(`正在依次下载全部 ${studioImages.length} 张图片`);
+  };
+
+  const uniqueReferences = useMemo(() => {
+    const items = run?.evidence_bundle?.items ?? [];
+    const seen = new Set<string>();
+    return items.filter((it) => {
+      if (!it.canonical_url || seen.has(it.canonical_url)) return false;
+      seen.add(it.canonical_url);
+      return true;
+    });
+  }, [run?.evidence_bundle?.items]);
+
+  const xhsTitleCount = artJson?.title ? xhsTitleUnits(artJson.title) : 0;
+
+  const contextualPrompts = useMemo(() => {
+    if (kind === 'intel_article') {
+      return [
+        '给这篇文章换 3 个更抓人的公众号标题',
+        '把这篇定稿长文拆成 3 张小红书图文',
+        '记住：以后写文章禁用「综上所述」，行文克制客观',
+      ];
+    }
+    if (kind === 'xhs_card') {
+      return [
+        '把小红书正文改得更口语自然一点',
+        '再帮我拟 3 个不超过 20 字的小红书爆款标题',
+      ];
+    }
+    return ['换一种更柔和极简的色调重新做 2 张图'];
+  }, [kind]);
 
   const triggerDownloadUrl = (url: string, filename: string) => {
     const a = document.createElement('a');
@@ -629,11 +693,23 @@ export function ChatWorkbench({
               onChange={(e) => onSelectRun(e.target.value)}
               aria-label="切换历史内容"
             >
-              {runs.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.objective.slice(0, 26)} · {STATUS_ZH[r.status] ?? r.status}
-                </option>
-              ))}
+              {runs.map((r) => {
+                const kindTag =
+                  r.workflow_kind === 'xhs_card'
+                    ? '小红书'
+                    : r.workflow_kind === 'image_batch'
+                      ? '生图'
+                      : '公众号';
+                const label =
+                  r.article?.title ||
+                  (typeof r.artifact_json?.title === 'string' && r.artifact_json.title) ||
+                  r.objective;
+                return (
+                  <option key={r.id} value={r.id}>
+                    [{kindTag}] {label.slice(0, 22)} · {STATUS_ZH[r.status] ?? r.status}
+                  </option>
+                );
+              })}
             </select>
           )}
         </div>
@@ -658,24 +734,45 @@ export function ChatWorkbench({
         <section className="cw-chat-col" aria-label="对话操作区">
           <div className="cw-messages">
             {chatMsgs.length === 0 ? (
-              <div className="cw-welcome">
-                <h1>今天想做什么？</h1>
-                <p>
-                  直接用大白话告诉我，查资料、写文章、配图、改稿我直接开始做；过程全程透明，随时能喊停，定稿后一键复制排版或存进草稿箱。
-                </p>
-                <div className="cw-starters">
-                  {STARTERS.map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      className="cw-starter-btn cw-press"
-                      onClick={() => submit(s)}
-                    >
-                      {s}
-                    </button>
-                  ))}
+              run || fallbackSummary ? (
+                <div className="cw-welcome">
+                  <h1>正在查看这份成品</h1>
+                  <p>
+                    《{(run?.article?.title || artJson?.title || displayObjective).slice(0, 36)}》——你可以直接在下方说要怎么微调，点右侧段落「改这段」，或点右上角「新对话」开启新创作。
+                  </p>
+                  <div className="cw-starters">
+                    {contextualPrompts.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        className="cw-starter-btn cw-press"
+                        onClick={() => void submit(s)}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="cw-welcome">
+                  <h1>今天想做什么？</h1>
+                  <p>
+                    直接用大白话告诉我，查资料、写文章、配图、改稿我直接开始做；过程全程透明，随时能喊停，定稿后一键复制排版或存进草稿箱。
+                  </p>
+                  <div className="cw-starters">
+                    {STARTERS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        className="cw-starter-btn cw-press"
+                        onClick={() => void submit(s)}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )
             ) : (
               chatMsgs.map((m) => (
                 <div key={m.id} className={`cw-bubble ${m.role}`}>
@@ -918,6 +1015,15 @@ export function ChatWorkbench({
                         type="button"
                         className="tool-btn cw-press"
                         disabled={actionBusy || busyNow}
+                        onClick={() => onDeriveXhsCards(run.id, run.article!.title)}
+                        title="基于这篇定稿长文一键拆成 3 张 3:4 小红书套图"
+                      >
+                        <Sparkles size={13} /> 转小红书
+                      </button>
+                      <button
+                        type="button"
+                        className="tool-btn cw-press"
+                        disabled={actionBusy || busyNow}
                         onClick={() => {
                           onClearWechatError();
                           setReviewOpen(true);
@@ -952,6 +1058,15 @@ export function ChatWorkbench({
                       }}
                     >
                       <Copy size={13} /> 复制整套文案
+                    </button>
+                  )}
+                  {(kind === 'xhs_card' || kind === 'image_batch') && studioImages.length > 1 && (
+                    <button
+                      type="button"
+                      className="tool-btn cw-press"
+                      onClick={handleDownloadAllStudioImages}
+                    >
+                      <Download size={13} /> 下载全部图片 ({studioImages.length})
                     </button>
                   )}
                   {failed && (
@@ -1153,6 +1268,26 @@ export function ChatWorkbench({
                         onRegenIllustration={(illId) => onRegenIllustration(illId)}
                       />
 
+                      {/* Collapsible verified reference list so readers/authors can check every claim */}
+                      {uniqueReferences.length > 0 && (
+                        <details className="cw-refs-card">
+                          <summary className="tabular">
+                            参考来源（{uniqueReferences.length} 篇已核验网页，复制公众号排版时会自动整理至文末）
+                          </summary>
+                          <ul>
+                            {uniqueReferences.map((ev) => (
+                              <li key={ev.ref_code}>
+                                <span className="cw-cite-sup">{ev.ref_code}</span>
+                                <a href={ev.canonical_url} target="_blank" rel="noreferrer">
+                                  {ev.source_title || ev.canonical_url}
+                                  <ExternalLink size={11} />
+                                </a>
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
+
                       {/* Honest lightweight usage summary */}
                       {totalTokens > 0 && (
                         <footer className="cw-usage-foot tabular">
@@ -1184,7 +1319,15 @@ export function ChatWorkbench({
                     )}
                     {kind === 'xhs_card' && artJson?.title && (
                       <div className="cw-xhs-copy">
-                        <h2>{artJson.title}</h2>
+                        <div className="cw-xhs-title-row">
+                          <h2>{artJson.title}</h2>
+                          <span
+                            className={`cw-xhs-count tabular ${xhsTitleCount <= 20 ? 'ok' : 'warn'}`}
+                            title="小红书标题上限 20 字（中文算 1，英文数字算 0.5）"
+                          >
+                            标题 {Number.isInteger(xhsTitleCount) ? xhsTitleCount : xhsTitleCount.toFixed(1)}/20 字
+                          </span>
+                        </div>
                         {artJson.body && <p>{artJson.body}</p>}
                         {Array.isArray(artJson.tags) && artJson.tags.length > 0 && (
                           <div className="cw-tags">

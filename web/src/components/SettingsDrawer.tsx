@@ -135,6 +135,9 @@ export function SettingsDrawer({ onClose, onUpdated, onOpenSystemView }: Props) 
   const [configVersion, setConfigVersion] = useState<number>(0);
   const [devMode, setDevMode] = useState(false);
   const [quickKeys, setQuickKeys] = useState<Record<string, string>>({});
+  const [writingPrefs, setWritingPrefs] = useState<string[]>([]);
+  const [newPrefInput, setNewPrefInput] = useState('');
+  const [savingPrefs, setSavingPrefs] = useState(false);
   const [rolesOpen, setRolesOpen] = useState(false);
   const [savingRoles, setSavingRoles] = useState(false);
   const [wechat, setWechat] = useState<WeChatView | null>(null);
@@ -201,7 +204,44 @@ export function SettingsDrawer({ onClose, onUpdated, onOpenSystemView }: Props) 
       const target = list.find((x) => x.id === expandedId) ?? list[0];
       if (target) syncEditor(target);
     }
+    try {
+      const pr = await fetch('/api/v1/settings/policy');
+      if (pr.ok) {
+        const pd = await pr.json();
+        const prefs = pd.policy?.writing_preferences;
+        if (Array.isArray(prefs)) setWritingPrefs(prefs.filter((x: unknown): x is string => typeof x === 'string'));
+      }
+    } catch {
+      /* ignore */
+    }
   }, [expandedId]);
+
+  const saveWritingPreferences = async (nextPrefs: string[]) => {
+    setSavingPrefs(true);
+    try {
+      const res = await fetch('/api/v1/settings/policy', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ patch: { writing_preferences: nextPrefs } }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      const saved = d.policy?.writing_preferences;
+      if (Array.isArray(saved)) setWritingPrefs(saved);
+      setNotes((prev) => ({
+        ...prev,
+        prefs: { ok: true, text: '已保存写作习惯，后续写稿和配图会自动生效' },
+      }));
+      onUpdated();
+    } catch (e) {
+      setNotes((prev) => ({
+        ...prev,
+        prefs: { ok: false, text: e instanceof Error ? e.message : '保存习惯失败' },
+      }));
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -790,6 +830,76 @@ export function SettingsDrawer({ onClose, onUpdated, onOpenSystemView }: Props) 
                   </div>
                 </div>
               )}
+            </div>
+
+            <div className="mc-row">
+              <div className="mc-row-head">
+                <div className="mc-row-info">
+                  <div className="mc-title-line">
+                    <span className={`rf-status-dot status-${writingPrefs.length > 0 ? 'done' : 'idle'}`} />
+                    <strong>4. 我的写作习惯（可选）</strong>
+                    <span className="insp-pill-gray tabular">{writingPrefs.length} 条</span>
+                  </div>
+                  <div className="mc-sub-line">
+                    <span>不用懂提示词，用大白话写下偏好（也可以直接在对话里说「记住以后…」）</span>
+                  </div>
+                </div>
+              </div>
+              {notes.prefs && (
+                <div
+                  className={`insp-invariant-box ${notes.prefs.ok ? 'ok' : ''}`}
+                  style={{ padding: '6px 9px', fontSize: 11.5 }}
+                >
+                  {notes.prefs.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                  <span>{notes.prefs.text}</span>
+                </div>
+              )}
+              {writingPrefs.length > 0 && (
+                <div className="cw-pref-chips">
+                  {writingPrefs.map((pref) => (
+                    <span key={pref} className="cw-pref-chip">
+                      {pref}
+                      <button
+                        type="button"
+                        aria-label={`删除习惯：${pref}`}
+                        disabled={savingPrefs}
+                        onClick={() => void saveWritingPreferences(writingPrefs.filter((p) => p !== pref))}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <input
+                  className="insp-input"
+                  placeholder="例：禁用「综上所述」/ 风格克制客观 / 配图用浅木极简风"
+                  value={newPrefInput}
+                  onChange={(e) => setNewPrefInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newPrefInput.trim()) {
+                      e.preventDefault();
+                      const val = newPrefInput.trim();
+                      setNewPrefInput('');
+                      void saveWritingPreferences([...writingPrefs, val]);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn-blue mc-sm cw-press"
+                  disabled={savingPrefs || !newPrefInput.trim()}
+                  onClick={() => {
+                    const val = newPrefInput.trim();
+                    if (!val) return;
+                    setNewPrefInput('');
+                    void saveWritingPreferences([...writingPrefs, val]);
+                  }}
+                >
+                  记住
+                </button>
+              </div>
             </div>
 
             <div className="mc-row" style={{ background: '#FAF9F6' }}>

@@ -783,6 +783,48 @@ mod tests {
         assert!(patched.ends_with(&md[blocks[5].byte_end..]));
         assert!(replace_markdown_block(md, 99, "nope").is_err());
     }
+
+    #[test]
+    fn enforces_xhs_20_unit_title_limit() {
+        assert_eq!(xhs_title_units("AI工具"), 3.0); // A(0.5)+I(0.5)+工(1)+具(1)
+        assert_eq!(xhs_title_units("2026效率指南"), 6.0); // 4*0.5 + 4*1.0
+        let short = "极简书房5法则，专注力翻倍";
+        assert!(xhs_title_units(short) <= 20.0);
+        assert_eq!(enforce_xhs_title_limit(short, 20.0), short);
+
+        let too_long = "这是一条非常非常非常长而且明显超过二十个汉字单位限制的小红书测试标题";
+        let trimmed = enforce_xhs_title_limit(too_long, 20.0);
+        assert!(xhs_title_units(&trimmed) <= 20.0);
+        assert!(!trimmed.is_empty());
+    }
+}
+
+/// Computes Xiaohongshu character units: ASCII characters count as 0.5, non-ASCII (e.g. CJK) as 1.0.
+pub fn xhs_title_units(s: &str) -> f32 {
+    s.chars()
+        .map(|c| if c.is_ascii() { 0.5 } else { 1.0 })
+        .sum()
+}
+
+/// Trims a Xiaohongshu note title cleanly within `max_units` (default platform cap: 20.0 units)
+/// without splitting UTF-8 code points or leaving dangling punctuation.
+pub fn enforce_xhs_title_limit(title: &str, max_units: f32) -> String {
+    let cleaned = title.trim().replace(['\r', '\n'], " ");
+    if xhs_title_units(&cleaned) <= max_units {
+        return cleaned;
+    }
+    let mut out = String::new();
+    let mut used = 0.0f32;
+    for ch in cleaned.chars() {
+        let w = if ch.is_ascii() { 0.5 } else { 1.0 };
+        if used + w > max_units {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.trim_end_matches(['，', '、', '：', ':', ',', ' ', '-', '—'])
+        .to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

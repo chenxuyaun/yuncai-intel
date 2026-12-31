@@ -77,6 +77,9 @@ pub struct RuntimePolicy {
     pub auto_revise_max_rounds: u32,
     pub auto_generate_cover: bool,
 
+    // Plain-language personal writing & visual preferences remembered across sessions
+    pub writing_preferences: Vec<String>,
+
     // Core System Prompts & Temperatures
     pub writer_prompt: String,
     pub writer_temperature: f32,
@@ -122,6 +125,7 @@ impl Default for RuntimePolicy {
             default_budget_max_cost_usd: 1.5,
             auto_revise_max_rounds: 0,
             auto_generate_cover: false,
+            writing_preferences: Vec::new(),
             writer_prompt: DEFAULT_WRITER_PROMPT.into(),
             writer_temperature: 0.65,
             fork_temperature: 0.78,
@@ -170,6 +174,14 @@ impl RuntimePolicy {
         self.default_budget_max_tokens = self.default_budget_max_tokens.clamp(10_000, 5_000_000);
         self.default_budget_max_cost_usd = self.default_budget_max_cost_usd.clamp(0.05, 50.0);
         self.auto_revise_max_rounds = self.auto_revise_max_rounds.clamp(0, 3);
+        let mut seen_prefs = std::collections::HashSet::new();
+        self.writing_preferences = self
+            .writing_preferences
+            .into_iter()
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty() && seen_prefs.insert(s.clone()))
+            .take(20)
+            .collect();
 
         let keep = |s: String, fallback: &str| {
             let t = s.trim();
@@ -194,6 +206,21 @@ impl RuntimePolicy {
         self.image_expand_temperature = t_clamp(self.image_expand_temperature);
         self.derive_temperature = t_clamp(self.derive_temperature);
         self
+    }
+
+    /// Formats remembered personal writing preferences as an injectable prompt block (empty if none).
+    pub fn writing_preferences_block(&self) -> String {
+        if self.writing_preferences.is_empty() {
+            return String::new();
+        }
+        let bullets = self
+            .writing_preferences
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{}. {p}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("【作者个人写作与配图偏好（必须优先遵守）】\n{bullets}")
     }
 }
 
